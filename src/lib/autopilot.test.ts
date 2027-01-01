@@ -50,7 +50,7 @@ describe("autopilotStepWith", () => {
           return flags.readFails ? { ok: false } : { ok: true, data: records };
         }
         if (flags.writeFails) return { ok: false };
-        if (!flags.mismatch) records = [{ detail: String(body?.detail), updated_at: String(body?.updated_at) }];
+        if (!flags.mismatch) records = [{ detail: String(body?.["detail"]), updated_at: String(body?.["updated_at"]) }];
         return { ok: true, data: records };
       },
     };

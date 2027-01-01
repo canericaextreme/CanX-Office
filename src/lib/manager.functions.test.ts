@@ -837,7 +837,7 @@ describe("owner autopilot controls before the AI and queue", () => {
     let rows = [...initial];
     const rest = vi.fn(async (_token: string, method: string, _path: string, body?: Record<string, unknown>) => {
       if (method === "GET") return failRead ? { ok: false } : { ok: true, data: rows };
-      rows = [{ detail: String(body?.detail), updated_at: String(body?.updated_at) }];
+      rows = [{ detail: String(body?.["detail"]), updated_at: String(body?.["updated_at"]) }];
       return { ok: true, data: rows };
     });
     const advanceBuilderQueue = vi.fn(async (builder: "claude" | "codex") => ({ builder, checked: true, finished: [], detail: "Queue checked" }));
