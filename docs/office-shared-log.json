@@ -534,7 +534,7 @@
     },
     {
       "id": "2027-01-01-office-independence-prepared",
-      "at": "2027-01-01T23:30:00Z",
+      "at": "2027-01-01T22:15:00Z",
       "actor": "Claude",
       "kind": "action",
       "audience": "office-status",
