@@ -20,6 +20,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && vars.CANX_CLAUDE_ENABLED != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      spend: ${{ steps.implement.outputs.spend }}
     permissions:
       contents: read
     steps:
@@ -56,14 +58,33 @@ jobs:
           npm install --prefix /tmp/canx-claude-cli --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.289
           node /tmp/canx-claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
       - name: Implement requested change
+        id: implement
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BUILD_BUDGET: ${{ inputs.max_budget_usd }}
         run: |
           node - <<'JS'
+          const fs = require('fs');
           const budget = Number(process.env.BUILD_BUDGET);
           if (!Number.isFinite(budget) || budget < 0.1 || budget > 10) throw Error('Missing owner-approved build budget');
           if (!process.env.ANTHROPIC_API_KEY?.trim()) throw Error('Claude API credential not configured');
+          // Free check (lists models, no AI tokens). Build 26 and the merge robot were both stopped by a refused
+          // key that was reported as "finished without a report". Never print the key or the provider's reply.
+          (async () => {
+            let status = 0;
+            try {
+              const res = await fetch('https://api.anthropic.com/v1/models?limit=1', { redirect: 'error', signal: AbortSignal.timeout(15000),
+                headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY.trim(), 'anthropic-version': '2023-06-01' } });
+              status = res.status;
+            } catch { /* a network problem is not proof of a bad key; let the build try */ }
+            if (status === 401 || status === 403) {
+              const line = `Anthropic refused the Claude key saved in GitHub (HTTP ${status}). Nothing was built and nothing was spent. John: replace the ANTHROPIC_API_KEY secret in GitHub Actions; the Office's own key is separate.`;
+              if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Claude builder\n\n${line}\n`);
+              console.log(`::error title=Claude key refused::${line}`);
+              if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'spend=0.00\n');
+              process.exitCode = 1;
+            }
+          })();
           JS
           # Claude Code 2.1.289 no longer has Glob, Grep or Write tools: asking for them silently gave the
           # builder only Read and Edit, so it could not search (most failed builds ran out of steps).
@@ -85,11 +106,13 @@ jobs:
             error_during_execution: 'Claude stopped with an error while working.',
           };
           const ok = process.argv[2] === '0' && !result.is_error && result.subtype === 'success' && !!result.result?.trim();
-          const why = ok ? 'Claude finished the candidate.' : (reasons[result.subtype] || (result.subtype === 'success' ? 'Claude finished without a report.' : 'Claude did not start or did not return a readable result.'));
+          const why = ok ? 'Claude finished the candidate.' : (reasons[result.subtype] || (result.is_error ? 'Claude stopped because its service returned an error before the work was done.' : result.subtype === 'success' ? 'Claude finished without a report.' : 'Claude did not start or did not return a readable result.'));
           const facts = `steps ${result.num_turns ?? '?'}, cost US$${typeof result.total_cost_usd === 'number' ? result.total_cost_usd.toFixed(2) : '?'}, result ${result.subtype ?? 'none'}`;
           const denied = Array.isArray(result.permission_denials) ? result.permission_denials.length : 0;
           const line = `${why} (${facts}${denied ? `, ${denied} refused tool calls` : ''})`;
           console.log(line);
+          // The Office reads this number to replace the amount it held for the build. Unknown stays unknown.
+          if (process.env.GITHUB_OUTPUT && typeof result.total_cost_usd === 'number' && result.total_cost_usd >= 0) fs.appendFileSync(process.env.GITHUB_OUTPUT, `spend=${result.total_cost_usd.toFixed(4)}\n`);
           if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Claude builder\n\n${line}\n`);
           if (result.result?.trim()) fs.writeFileSync('/tmp/canx-claude-result.md', result.result);
           if (!ok) { console.log(`::error title=Claude builder stopped::${line}`); process.exit(1); }
@@ -154,3 +177,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/claude/propose.mjs
+  # The job's name carries the real cost, so the Office can read it with the access it already has.
+  spend:
+    name: "Spend record: US$${{ needs.build.outputs.spend || '?' }}"
+    needs: build
+    if: always() && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: echo "Recorded."
