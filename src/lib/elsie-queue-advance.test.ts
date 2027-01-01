@@ -181,3 +181,17 @@ describe('Elsie builder queue', () => {
     expect((await handoffMustQueue(o.deps, 't', 'claude', false)).queue).toBe(true);
   });
 });
+
+describe("automatic queue release rechecks the autopilot immediately before claim", () => {
+  it("leaves an explicitly queued task untouched when the saved switch cannot be read", async () => {
+    const o = office();
+    const id = o.add({ title: "Change the Finance room labels" });
+    expect((await queueTaskForBuilderWith(o.deps, "t", id, "claude")).ok).toBe(true);
+    const result = await advanceElsieQueueWith(o.deps, "t", "claude", true);
+    expect(result.started).toBeUndefined();
+    expect(result.detail).toContain("Automatic release held");
+    expect(o.claims).toEqual([]);
+    expect(o.requests()).toEqual([]);
+    expect(o.tasks.get(id)?.status).toBe("open");
+  });
+});

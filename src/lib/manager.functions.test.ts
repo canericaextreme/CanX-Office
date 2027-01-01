@@ -830,3 +830,65 @@ describe("Elsie restricted Brain save dispatch", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 });
+
+describe("owner autopilot controls before the AI and queue", () => {
+  type SwitchRow = { detail: string; updated_at: string };
+  function switchFixture(initial: SwitchRow[] = [], failRead = false) {
+    let rows = [...initial];
+    const rest = vi.fn(async (_token: string, method: string, _path: string, body?: Record<string, unknown>) => {
+      if (method === "GET") return failRead ? { ok: false } : { ok: true, data: rows };
+      rows = [{ detail: String(body?.detail), updated_at: String(body?.updated_at) }];
+      return { ok: true, data: rows };
+    });
+    const advanceBuilderQueue = vi.fn(async (builder: "claude" | "codex") => ({ builder, checked: true, finished: [], detail: "Queue checked" }));
+    const reserve = vi.fn(async () => ({ allowed: true as const, reservationId: "r1", remainingToday: 10 }));
+    const fetchImpl = vi.fn(async (input: unknown) => String(input).includes("/v1/models/")
+      ? Response.json({}) : Response.json({ output_text: "Routine answer." }));
+    const manager = deps({ verifyOwner: async () => OWNER, workbenchRest: rest as unknown as NonNullable<ManagerDeps["workbenchRest"]>,
+      advanceBuilderQueue, queueAutoAdvance: true, reserve, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const send = (content: string) => runManagerChatWith(manager, { accessToken: "t", messages: [{ role: "user", content }] });
+    return { manager, send, rest, reserve, fetchImpl, advanceBuilderQueue };
+  }
+  const on = { detail: "AUTOPILOT: on", updated_at: "2026-10-21T15:00:00Z" };
+
+  it("stops, reads back, and holds later ordinary turns; resume does not start work in that turn", async () => {
+    const f = switchFixture([on]);
+    expect(await f.send("Stop everything")).toMatchObject({ ok: true, provider: "none", text: expect.stringContaining("Autopilot stopped and saved") });
+    expect(f.rest.mock.calls.map(c => c[1])).toEqual(["GET", "PATCH", "GET"]);
+    expect(f.reserve).not.toHaveBeenCalled();
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    expect(await f.send("Check autopilot status")).toMatchObject({ ok: true, text: expect.stringContaining("Autopilot is stopped") });
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    const callsBeforeResume = f.fetchImpl.mock.calls.length;
+    expect(await f.send("Resume work")).toMatchObject({ ok: true, provider: "none", text: expect.stringContaining("Autopilot resumed and saved") });
+    expect(f.fetchImpl.mock.calls).toHaveLength(callsBeforeResume);
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ initial: [], failRead: false }, { initial: [on], failRead: true }, { initial: [{ ...on, detail: "AUTOPILOT: unknown" }], failRead: false }])("does not advance either builder when missing/invalid/unreadable: %j", async ({ initial, failRead }) => {
+    const f = switchFixture(initial, failRead);
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    expect(f.rest.mock.calls.every(c => c[1] === "GET")).toBe(true);
+  });
+
+  it("reports an unconfirmed stop without a paid call or queue release", async () => {
+    const f = switchFixture([on], true);
+    expect(await f.send("Stop everything")).toMatchObject({ ok: false, provider: "none", actionResults: [expect.objectContaining({ name: "office_autopilot", status: "stopped" })], detail: expect.stringContaining("not confirmed") });
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+  });
+
+  it("does not write or call any provider for a stop without owner verification", async () => {
+    const f = switchFixture([on]);
+    const reply = await runManagerChatWith({ ...f.manager, verifyOwner: async () => deny("mfa_required") }, { accessToken: "t", messages: [{ role: "user", content: "Stop everything" }] });
+    expect(reply.ok).toBe(false);
+    expect(f.rest).not.toHaveBeenCalled();
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+  });
+});
