@@ -44,7 +44,7 @@ export function resourceOverview(readings:readonly CapacityReading[],options:Mon
   const threshold=reached.length?Math.max(...reached):undefined;
   const state=r.confidence==='estimated'?'estimated':available===0?'exhausted':threshold!==undefined?'near-limit':'available';
   const recommendation=r.confidence==='estimated'?'Estimate only; verify before any capacity decision.':available===0?'Checkpoint affected work; notify owner; do not start work requiring this resource.':threshold!==undefined?'Notify owner and forecast capacity before the next checkpoint.':'Capacity observed; existing authorization and reservation gates still apply.';
-  return {provider,confidence:r.confidence,observedAt:r.observedAt,unit:r.unit,available,usedPercent,threshold,state,recommendation};
+  return {provider,confidence:r.confidence,observedAt:r.observedAt,unit:r.unit,available,usedPercent,...(threshold===undefined?{}:{threshold}),state,recommendation};
  });
 }
 export function workerBottlenecks(workers:readonly WorkerHeartbeat[],options:MonitorOptions) {
