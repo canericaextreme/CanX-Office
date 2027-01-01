@@ -1,3 +1,4 @@
+import { ElsieWorkerControls } from '@/components/office/ElsieWorkerControls';
 import { createFileRoute } from "@tanstack/react-router";
 import { RoomShell } from "@/components/office/RoomShell";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -40,6 +41,7 @@ function BuildTesting() {
         <RoomBox id="build-testing.connections" name="Assistant connections"><AssistantConnectionsPanel /></RoomBox>
         <RoomBox id="build-testing.view-access" name="View access"><ViewAccessPanel /></RoomBox>
         <RoomBox id="build-testing.health" name="Office health"><OfficeHealthPanel /></RoomBox>
+        <ElsieWorkerControls />
         <RoomBox id="build-testing.room-check" name="Room connection check"><RoomConnectionCheck /></RoomBox>
         <RoomBox id="build-testing.examples" name="Planning examples — not live build status"><Card className="border-border bg-card">
           <CardHeader>

@@ -522,6 +522,33 @@
       "audience": "office-status",
       "summary": "Implemented local Work Board state filters and compact task details, with John decision tasks first. No publication or production checks; date-based numbering excluded.",
       "evidence": "src/routes/_office/work-board.tsx; Work Board decision/filter, decision helper and task evidence tests: 24 passed; TypeScript check passed. Device and signed-in acceptance unverified."
+    },
+    {
+      "id": "2026-10-20-worker-candidate-checkpoint",
+      "at": "2026-10-20T01:18:00Z",
+      "actor": "ChatGPT",
+      "kind": "observation",
+      "audience": "office-status",
+      "summary": "Continued PR181 with held durable worker ledger, scoped HTTP runtime and fault tests. No production activation. Mobile continuation PR184 merged and Lovable synced; signed-in mobile and voice acceptance remains blocked by the available browser sign-in wall. DLC remains unidentified after GitHub, Work Board, Brain and prior-evidence searches.",
+      "evidence": "PR184 f339698; merged 55ec289. Worker candidate: typecheck, production build,1986 Vitest tests and12 disposable PostgreSQL tests passed; replacement process cannot reclaim an uncertain attempt. Visible owner authorization/Stop controls prepared. Authoritative accounting, enforced Codex cost ceiling, secure service provisioning, independent security review and live unattended acceptance remain outstanding. PR185 diagnostics merged as0c9ecd5. Publication699eadf1-e308-4ace-886a-eeb73af3d49d requested; API status pending. Live signed-out header, Synopsis and Elsie panel observed on index-D8sb5iof.js; authenticated device/voice checks not passed."
+    },
+    {
+      "id": "2027-01-01-worker-continuity-draft",
+      "at": "2027-01-01T17:33:46Z",
+      "actor": "ChatGPT",
+      "kind": "action",
+      "audience": "office-status",
+      "summary": "Step 2 issue #277: prepared provider-isolated worker continuity and read-only resource-monitor policy in draft PR181. Build status bridge recovered; original request was not claimed. No paid dispatch or production activation.",
+      "evidence": "Live Codex status read returned runs; last run #42650452951 dated 2026-11-09. Exact request receipt c47f84b2-5d7d-4f18-a32b-4c15d61d0277 absent from build-request ledger. Existing main and Lovable revision 7645e9f. Draft no longer leases unbounded Codex before Claude, isolates known-provider reconciliation failure, reports worker identity, retains shared-ledger and stop/receipt guards. Synthetic Node checks passed; provider adapters, persistent alerts, current-main reconciliation and live unattended acceptance remain outstanding. No new spend or permission changes."
+    },
+    {
+      "id": "2027-01-01-worker-reconciled",
+      "kind": "action",
+      "at": "2027-01-01T17:33:46Z",
+      "actor": "ChatGPT",
+      "audience": "office-status",
+      "summary": "Reconciled held PR181 against main 7645e9f with draft-only canonical Stop check and recoverable wait on missing spending evidence.",
+      "evidence": "Saved Office autopilot note independently read as stopped. Current-main classifier and worker tests: 22 Vitest tests passed. New held SQL regression tests committed but not executed locally; production unchanged. No provider credentials, migrations applied, paid job, or activation."
     }
   ]
 }
