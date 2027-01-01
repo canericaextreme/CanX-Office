@@ -7,6 +7,22 @@ const deps = (authorize = async () => true): OfficeMcpDeps => ({ resource, issue
 const request = (body: unknown, headers = {}) => new Request(resource, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer token", ...headers }, body: JSON.stringify(body) });
 const rpc = (method: string, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 describe("Office MCP access boundary", () => {
+  it('loads goals at connector startup only through the existing working-grant path', async () => {
+    const work = vi.fn(async () => ({ records: [{ data: { id: 'office-goals-master-20261021', detail: 'STARTUP_GOAL_FIXTURE', provenance: 'john' } }] }));
+    const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } };
+    const response = await handleOfficeMcp(request(rpc('initialize', params)), { ...deps(), work });
+    expect((await response.json()).result.instructions).toContain('STARTUP_GOAL_FIXTURE');
+    expect(work).toHaveBeenCalledWith('token', 'read_office_records', expect.objectContaining({ id: 'office-goals-master-20261021' }));
+    const denied = await handleOfficeMcp(request(rpc('initialize', params)), { ...deps(), work: async () => { throw Error('grant absent'); } });
+    expect((await denied.json()).result.instructions).toContain('NOT AVAILABLE');
+  });
+  it("exposes pending handoff receipts as tool failures without losing recovery details", async () => {
+    const receipt = { verified:false, completion:"pending", historyId:"handoff-job-chatgpt-job-123" };
+    const response = await handleOfficeMcp(request(rpc("tools/call", { name:"write_office_record", arguments:{collection:"office_notes",id:"handoff-latest-chatgpt",data:{}} })), {...deps(),work:async()=>receipt});
+    const body = await response.json();
+    expect(body.result.isError).toBe(true);
+    expect(JSON.parse(body.result.content[0].text)).toEqual(receipt);
+  });
   it("reads scoped metadata with the authenticated token and reports failed reads", async () => {
     const status = vi.fn(async () => ({projects:[{id:"project-id",name:"Saved project"}],tasks:[]}));
     const d = {...deps(),status};
@@ -62,6 +78,8 @@ describe("Office MCP access boundary", () => {
     const plan = readOfficeConnectionPlan();
     plan.steps.length = 0;
     expect(readOfficeConnectionPlan().steps.length).toBeGreaterThan(0);
-    for (const id of ["chatgpt", "claude", "elsie", "acceptance"]) expect(readOfficeConnectionPlan().steps.find(s => s.id === id)?.status).toBe("pending");
+    // A step is only marked verified by hand, with a dated piece of evidence; renewal/revocation stays open until tested.
+    for (const step of readOfficeConnectionPlan().steps.filter(s => s.status === "verified")) expect(step.evidence).toMatch(/\b\d{1,2} (Oct|Nov|Dec) 20\d\d\b/);
+    expect(readOfficeConnectionPlan().steps.find(s => s.id === "acceptance")?.status).toBe("pending");
   });
 });

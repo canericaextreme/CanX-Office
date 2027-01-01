@@ -95,7 +95,7 @@ beforeEach(() => {
         result: "Build passed.",
       }),
       task({ id: "yellow", title: "Legal deadlines", risk: "yellow" }),
-      task({ id: "plain", title: "Ordinary job" }),
+      task({ id: "plain", title: "Ordinary job", task_number: "WB-11-03-2026-1" }),
     ],
     assignments: [],
     approvals: [pending],
@@ -121,12 +121,18 @@ describe("Work Board decisions waiting on John", () => {
     ).toBe("#task-hold");
   });
 
+  it("shows the saved date number on new tasks and nothing on older ones", () => {
+    render(<WorkBoard />);
+    expect(within(card("plain")).getByText("WB-11-03-2026-1")).toBeTruthy();
+    expect(within(card("hold")).queryByText(/^WB-/)).toBeNull();
+  });
+
   it("the filter shows only what needs John, and back", () => {
     render(<WorkBoard />);
-    fireEvent.click(screen.getByRole("button", { name: "Show only what needs me (3)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Needs John" }));
     expect(document.getElementById("task-plain")).toBeNull();
     expect(card("hold")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Show all tasks" }));
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
     expect(card("plain")).toBeTruthy();
   });
 
@@ -225,5 +231,171 @@ describe("Work Board decisions waiting on John", () => {
       screen.getByRole("heading", { name: "Nothing is waiting on you right now." }),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Show only/ })).toBeNull();
+  });
+});
+
+describe("Work Board compact filters", () => {
+  it("keeps John first without changing saved task order and collapses secondary details", () => {
+    memory.tasks = [task({ id: "plain" }), task({ id: "review", risk: "yellow" })];
+    render(<WorkBoard />);
+    expect(Array.from(document.querySelectorAll('[id^="task-"]')).map((el) => el.id)).toEqual([
+      "task-review",
+      "task-plain",
+    ]);
+    expect(memory.tasks.map((t) => t.id)).toEqual(["plain", "review"]);
+    expect(card("plain").querySelector("details")?.open).toBe(false);
+    expect(within(card("review")).getByRole("button", { name: /Approve Task/ })).toBeTruthy();
+  });
+
+  // Saved order: ready, working, blocked, red, done, cancelled, yellow.
+  // The board's existing sort (stable) puts tasks that need John (blocked = waiting,
+  // yellow = unapproved yellow risk) first, then keeps saved order for the rest.
+  const mixedTasks = () => [
+    task({ id: "ready", title: "Ready job" }),
+    task({ id: "working", status: "in_progress", title: "Assigned job" }),
+    task({ id: "blocked", status: "waiting", title: "Waiting job" }),
+    task({ id: "red", risk: "red", title: "Stopped job" }),
+    task({ id: "done", status: "done", title: "Finished job" }),
+    task({ id: "cancelled", status: "cancelled", title: "Cancelled job" }),
+    task({ id: "yellow", risk: "yellow", title: "Approval job" }),
+  ];
+  const shownIds = () =>
+    Array.from(document.querySelectorAll('[id^="task-"]')).map((el) => el.id.slice(5));
+  const ACTIVE_ORDER = ["blocked", "yellow", "ready", "working", "red"];
+  const HISTORY_ORDER = ["done", "cancelled"];
+
+  it("filters saved states, preserves cancelled history and never writes on filter clicks", () => {
+    memory.tasks = mixedTasks();
+    render(<WorkBoard />);
+    for (const [filter, ids] of [
+      ["Ready", ["ready"]],
+      ["Working", ["working"]],
+      ["Blocked", ["blocked", "red"]],
+      ["Done", ["done"]],
+      ["Needs John", ["blocked", "yellow"]],
+      ["History", HISTORY_ORDER],
+      ["All", [...ACTIVE_ORDER, ...HISTORY_ORDER]],
+      ["Active", ACTIVE_ORDER],
+    ] as const) {
+      fireEvent.click(screen.getByRole("button", { name: filter }));
+      expect(screen.getByRole("button", { name: filter }).getAttribute("aria-pressed")).toBe(
+        "true",
+      );
+      expect(shownIds()).toEqual(ids);
+      expect(screen.queryByText("Buy a domain") !== null).toBe(
+        filter === "Needs John" || filter === "All" || filter === "Active",
+      );
+    }
+    expect(memory.tasks.map((t) => t.id)).toEqual([
+      "ready",
+      "working",
+      "blocked",
+      "red",
+      "done",
+      "cancelled",
+      "yellow",
+    ]);
+    for (const fn of Object.values(fns)) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("opens on Active, switches to History and back, in priority order", () => {
+    memory.tasks = mixedTasks();
+    render(<WorkBoard />);
+    // Active is the initial filter: unfinished tasks only, Needs John first.
+    expect(screen.getByRole("button", { name: "Active" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("false");
+    expect(shownIds()).toEqual(ACTIVE_ORDER);
+    expect(document.getElementById("task-done")).toBeNull();
+    expect(document.getElementById("task-cancelled")).toBeNull();
+    expect(screen.getByText("Buy a domain")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    expect(screen.getByRole("button", { name: "History" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "Active" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(shownIds()).toEqual(HISTORY_ORDER);
+    for (const id of ACTIVE_ORDER) expect(document.getElementById(`task-${id}`)).toBeNull();
+    expect(within(card("done")).getByText("Green — done")).toBeTruthy();
+    expect(within(card("cancelled")).getByText("Grey — cancelled")).toBeTruthy();
+    expect(screen.queryByText("Buy a domain")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Active" }));
+    expect(shownIds()).toEqual(ACTIVE_ORDER);
+    expect(within(card("blocked")).getByText("John — review needed")).toBeTruthy();
+    for (const fn of Object.values(fns)) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("shows empty History feedback when nothing is finished", () => {
+    memory.tasks = [task({ id: "plain" })];
+    memory.approvals = [];
+    render(<WorkBoard />);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    expect(screen.getByRole("status").textContent).toBe("No tasks match History.");
+    fireEvent.click(screen.getByRole("button", { name: "Active" }));
+    expect(shownIds()).toEqual(["plain"]);
+  });
+
+  it("shows empty filter feedback and leaves the controls available", () => {
+    memory.tasks = [task({ id: "plain" })];
+    memory.approvals = [];
+    render(<WorkBoard />);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByRole("status").textContent).toBe("No tasks match Done.");
+    expect(screen.getByRole("button", { name: "Needs John" })).toBeTruthy();
+  });
+});
+
+describe("Work Board status colours", () => {
+  it.each([
+    [{ status: "open" }, "Grey — not started", "border-border"],
+    [{ status: "in_progress" }, "Green — clear / assigned", "border-canx-green/60"],
+    [{ status: "done" }, "Green — done", "border-canx-green/60"],
+    [{ status: "waiting" }, "Yellow — waiting", "border-canx-yellow"],
+    [{ status: "cancelled" }, "Grey — cancelled", "border-border"],
+    [{ risk: "yellow" }, "Yellow — needs attention", "border-canx-yellow"],
+    [{ updated_at: "2020-01-01T00:00:00Z" }, "Yellow — stale", "border-canx-yellow"],
+    [{ risk: "red", status: "done" }, "Red — protected / integrity risk", "border-destructive"],
+    [{ risk: "red", status: "waiting" }, "Red — protected / integrity risk", "border-destructive"],
+    [
+      { risk: "red", updated_at: "2020-01-01T00:00:00Z" },
+      "Red — protected / integrity risk",
+      "border-destructive",
+    ],
+  ] as [Partial<ManagerTask>, string, string][])(
+    "shows %j with words and matching card colour",
+    (over, label, border) => {
+      memory = {
+        ...memory,
+        approvals: [],
+        tasks: [task({ id: "original-id", updated_at: new Date().toISOString(), ...over })],
+      };
+      render(<WorkBoard />);
+      // Done and cancelled tasks are listed under History, not the initial Active view.
+      if (over.status === "done" || over.status === "cancelled") {
+        expect(document.getElementById("task-original-id")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "History" }));
+      }
+      const item = card("original-id");
+      expect(within(item).getByText(label)).toBeTruthy();
+      expect(item.className).toContain(border);
+      expect(item.className).toContain("[overflow-wrap:anywhere]");
+      if (over.risk === "red") {
+        expect(within(item).queryByRole("button", { name: /Approve/ })).toBeNull();
+      }
+      for (const fn of Object.values(fns)) expect(fn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps long task content and existing IDs intact", () => {
+    const title = "UnbrokenTitle".repeat(40);
+    memory = { ...memory, approvals: [], tasks: [task({ id: "WB-10-21-2026-3", title })] };
+    render(<WorkBoard />);
+    expect(within(card("WB-10-21-2026-3")).getByText(title)).toBeTruthy();
+    expect(memory.tasks[0]?.id).toBe("WB-10-21-2026-3");
   });
 });

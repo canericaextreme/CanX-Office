@@ -1,7 +1,9 @@
 "use client";
 
+import { OFFICE_HOURS_VOICE } from "@/lib/office-hours";
+
 import { OfficeFiles } from "./OfficeFiles";
-import { ElsieAuthenticator } from "./ElsieAuthenticator";
+import { openOfficeAccount } from "@/lib/office-account-dialog";
 import { VoiceDiagnosticsPanel } from "./VoiceDiagnosticsPanel";
 import { recordVoiceDiag } from "@/lib/voice-diagnostics";
 
@@ -36,9 +38,12 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { captureOfficeView } from "@/lib/office-observe";
 import { observeCurrentRoom } from "@/lib/manager-observe.functions";
 import { parseRoomCommand, roomReportSource } from "@/lib/manager-room-commands";
+import { quickOfficeReply } from "@/lib/elsie-quick-reply";
+import { isOfficeRoomRoute, roomNavigationRefusal, roomNavigationResult } from "@/lib/room-navigation";
 import { collectDeviceSnapshot } from "@/lib/room-device-snapshot";
 import { readOfficeLabelPositions } from "@/lib/office-map";
 import { isSynopsisListRequest, synopsisListAnswer } from "@/lib/synopsis-context";
+import { collectScreenSnapshot } from "@/lib/room-screen";
 import { isRecallRequest, recapFromMessages } from "@/lib/conversation-recap";
 import { getRoomSnapshot } from "@/lib/room-snapshot.functions";
 import { useServerFn } from "@tanstack/react-start";
@@ -104,6 +109,7 @@ import { deleteSharedNote, listSharedNotes, saveSharedNotes } from "@/lib/record
 import { useDraggablePanel } from "@/lib/use-draggable-panel";
 import { useBackgroundScrollLock } from "@/lib/use-background-scroll-lock";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { usePhoneViewport } from "@/hooks/use-phone-viewport";
 import { useMobileOverlayShield } from "@/lib/use-mobile-overlay-shield";
 import { useTranscriptScrollContainment } from "@/lib/use-transcript-scroll-containment";
 import {
@@ -189,7 +195,9 @@ export function OfficeManager() {
   // The office underneath stays fixed while the Elsie panel is open.
   useBackgroundScrollLock(open && !minimized);
   // On phones the open panel sits inside a full-viewport layer so the office is never a touch target.
-  const isMobile = useIsMobile();
+  const narrowScreen = useIsMobile();
+  const phoneViewport = usePhoneViewport();
+  const isMobile = narrowScreen || phoneViewport.phone;
   const mobileShieldActive = isMobile && open && !minimized;
   const mobileShieldRef = useMobileOverlayShield<HTMLDivElement>(mobileShieldActive);
   const [tab, setTab] = useState<Tab>("now");
@@ -257,6 +265,10 @@ export function OfficeManager() {
   };
   const [composerHeight, setComposerHeight] = useState(60);
   const [composerCollapsed, setComposerCollapsed] = useState(true);
+  // Open a reachable paste target on phones, without autofocus/starting audio.
+  useEffect(() => {
+    if (isMobile && open) setComposerCollapsed(false);
+  }, [isMobile, open]);
   const dividerDrag = useRef<{ y: number; height: number } | null>(null);
   const resizeComposer = (height: number) => {
     setComposerHeight(Math.max(60, Math.min(height, window.innerHeight * 0.4)));
@@ -375,6 +387,16 @@ export function OfficeManager() {
   const session = useOwnerSession();
   const token = session.accessToken ?? "";
   const shared = session.shared;
+  // While a saved sign-in is still being checked, asking for the password
+  // again would only create a second sign-in that needs another code.
+  const askForVerification = () => {
+    if (session.state === "checking" || (session.state === "error" && session.savedSession)) {
+      setError("Elsie is still reconnecting to your saved sign-in. Try again in a few seconds; there is no need to sign in again.");
+      return;
+    }
+    setError("Paid Elsie conversations require owner verification in Account. Nothing was sent.");
+    openOfficeAccount();
+  };
   const context = useMemo(() => buildOfficeContext(), []);
   const managerTeam = useMemo(() => teamForManager(loadTeam()), []);
   const persistSummary = useServerFn(saveConversationSummary);
@@ -599,6 +621,11 @@ export function OfficeManager() {
   };
   const runRoomCommand = async (request: string): Promise<string | null> => {
     roomOutcomeRef.current = null;
+    // Same app-fact answer as the server, without a network/model round trip.
+    // The existing typed/voice completion path still checkpoints the answer.
+    const quick = quickOfficeReply(request, router.state.location.pathname, readOfficeLabelPositions(),
+      [...messagesRef.current].reverse().find((m) => m.role === "assistant")?.content);
+    if (quick !== null) { roomOutcomeRef.current = "display"; return quick; }
     // The Synopsis list is read from the menu itself, never from a model guess.
     if (isSynopsisListRequest(request)) {
       roomOutcomeRef.current = "display";
@@ -612,10 +639,24 @@ export function OfficeManager() {
     const command = parseRoomCommand(request, router.state.location.pathname);
     if (!command) return null;
     const out = (o: RoomOutcome, text: string) => { roomOutcomeRef.current = o; return text; };
+    // Websites, tabs and unknown rooms are refused before anything runs.
+    if (command.kind === "navigate-refused") return out("blocked", command.message);
     if (!session.stepUpComplete || !token) return out("blocked", "Complete owner verification before changing or inspecting a room.");
     if (roomActionLock.current) return out("blocked", "A room request is already running. Wait for its result.");
     roomActionLock.current = true;
     try {
+      if (command.kind === "open-read") {
+        setDelivery(`Opening ${command.room.shortLabel} for your saved-record question…`);
+        await router.navigate({ to: command.room.route });
+        if (router.state.location.pathname !== command.room.route)
+          return out("read_failed", "The requested room did not open. No record was read; do not treat navigation as complete.");
+        // Let the new room draw, so Elsie's room guide reads its boxes, not the last room's.
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        // Continue the original question through the shared manager path,
+        // with the newly opened room. A screenshot is not a Brain retrieval.
+        roomOutcomeRef.current = "read";
+        return null;
+      }
       if (command.kind === "move-panel") {
         setFullScreen(false);
         panel.moveToSide(command.side);
@@ -626,6 +667,21 @@ export function OfficeManager() {
         changeTextSize(command.size);
         roomOutcomeRef.current = "display";
         return `Conversation text is now ${command.size} pixels on this device. You can change it back with the Text size control.`;
+      }
+      if (command.kind === "navigate") {
+        // Display only: move this screen to an Office room route. No room
+        // read, picture or record change; "look" stays the inspection path.
+        const { room } = command;
+        if (!isOfficeRoomRoute(room.route)) return out("blocked", roomNavigationRefusal("external"));
+        try { await router.navigate({ to: room.route }); } catch { /* reported by the landing check below */ }
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        const result = roomNavigationResult(room, router.state.location.pathname);
+        if (!result.ok) return out("navigate_failed", result.message);
+        // The rest of "open X and read ..." goes to Elsie, who now reads room X.
+        if (command.followUp) { roomOutcomeRef.current = null; return null; }
+        // On a phone the panel covers the room; on a desktop it sits beside it.
+        if (isMobile) setMinimized(true);
+        return out("display", result.message);
       }
       const { room } = command;
       if (command.kind === "report") {
@@ -682,7 +738,7 @@ export function OfficeManager() {
       thread.push({ role: "user", content: request });
       // Voice uses the same per-request room read: the route open NOW, not at call start.
       const sentRoute = router.state.location.pathname;
-      const reply = await sendChat({ data: { accessToken: token, team: managerTeam, messages: thread, currentRoute: sentRoute, buildId: currentBuildVersion(), device: collectDeviceSnapshot(sentRoute), labelPositions: readOfficeLabelPositions(), voice: true } });
+      const reply = await sendChat({ data: { accessToken: token, team: managerTeam, messages: thread, currentRoute: sentRoute, buildId: currentBuildVersion(), device: collectDeviceSnapshot(sentRoute), screen: collectScreenSnapshot(sentRoute), labelPositions: readOfficeLabelPositions(), voice: true } });
       if (reply.ok && (reply.roomSnapshots?.length || reply.roomReadback?.length)) requestRoomRefresh("elsie-voice-reply");
       const voiceRoomNote = reply.ok ? roomReplyNote(sentRoute, router.state.location.pathname, reply.roomSnapshots, viewedSnapshot(sentRoute)) : "";
       // Skip the separate voice save only when the server confirmed its own save.
@@ -700,6 +756,19 @@ export function OfficeManager() {
     failSpokenTurn,
     liveVoiceMode,
   );
+
+  // Telemetry only: no audio, transcripts, provider calls or voice controls change.
+  useEffect(() => {
+    const active = realtimeManager.on ||
+      ["listening", "preparing", "speaking", "transcribing"].includes(managerVoice.phase);
+    const report = () => window.dispatchEvent(new CustomEvent(OFFICE_HOURS_VOICE, { detail: active }));
+    report();
+    const timer = setInterval(report, 2000);
+    return () => {
+      clearInterval(timer);
+      window.dispatchEvent(new CustomEvent(OFFICE_HOURS_VOICE, { detail: false }));
+    };
+  }, [realtimeManager.on, managerVoice.phase]);
 
   // One attempt per new completed discussion; a failed save needs an explicit retry.
   // No unload request: never claim a browser shutdown can finish an in-flight save.
@@ -872,7 +941,7 @@ export function OfficeManager() {
     }
     const handoffId = decision.kind === "attach" ? decision.id : undefined;
     if (!session.stepUpComplete || !token) {
-      setError("Enter the six-digit authenticator code below before talking with Elsie.");
+      askForVerification();
       if (handoffId) reportHandoff(handoffId, { status: "blocked", detail: "Authenticator step not complete. Nothing was sent.", canResend: true });
       return;
     }
@@ -948,7 +1017,7 @@ export function OfficeManager() {
           messages: modelHistory.slice(-20),
           currentRoute: sentRoute,
           buildId: currentBuildVersion(),
-          device: collectDeviceSnapshot(sentRoute),
+          device: collectDeviceSnapshot(sentRoute), screen: collectScreenSnapshot(sentRoute),
           labelPositions: readOfficeLabelPositions(),
         },
       });
@@ -1091,7 +1160,7 @@ export function OfficeManager() {
     if (realtimeManager.error) recordVoiceDiag("fallback", "fallback", "switched to record-and-reply");
     if (sendingRef.current) return;
     if (!session.stepUpComplete) {
-      setError("Enter the six-digit authenticator code below before talking with Elsie.");
+      askForVerification();
       return;
     }
     cancelVoiceActivity();
@@ -1177,6 +1246,10 @@ export function OfficeManager() {
             : "Talk to Elsie";
 
   const primaryVoiceAction = () => {
+    if (!session.stepUpComplete || !token) {
+      askForVerification();
+      return;
+    }
     if (realtimeManager.on || !historyReady) return;
     if (voiceModeRef.current) endVoiceMode();
     setError(null);
@@ -1231,14 +1304,16 @@ export function OfficeManager() {
           ref={mobileShieldRef}
           data-testid="astra-mobile-overlay"
           data-active={mobileShieldActive ? "true" : "false"}
+          style={mobileShieldActive ? phoneViewport.style : undefined}
           className={mobileShieldActive ? "pointer-events-auto fixed inset-0 z-[60] h-screen h-[100svh] h-[100dvh] w-screen overflow-hidden overscroll-none bg-background" : "contents"}
         >
         <aside
           ref={panel.ref as React.RefObject<HTMLElement>}
           id="office-manager-panel"
+          data-phone={mobileShieldActive ? "true" : undefined}
           aria-label="Office Manager"
           hidden={minimized}
-          style={mobileShieldActive ? undefined : fullScreen ? { top: 8, bottom: 8, left: 8, right: 56, width: "auto", height: "auto", maxWidth: "none", maxHeight: "none" } : { ...panel.style, bottom: Math.min(panel.style.bottom, 16) }}
+          style={mobileShieldActive ? phoneViewport.style : fullScreen ? { top: 8, bottom: 8, left: 8, right: 56, width: "auto", height: "auto", maxWidth: "none", maxHeight: "none" } : { ...panel.style, bottom: Math.min(panel.style.bottom, 16) }}
           className={`fixed z-40 ${
             minimized ? "hidden" : "flex"
           } flex-col overflow-hidden overscroll-contain border border-border bg-card shadow-2xl ${
@@ -1247,7 +1322,6 @@ export function OfficeManager() {
               : "h-[calc(100dvh-32px)] max-h-[960px] w-[min(64rem,calc(100vw-2rem))] max-w-[calc(100vw-16px)] resize rounded-xl"
           }`}
         >
-          <ElsieAuthenticator />
           <div className="canx-elsie-toolbar flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-secondary/60 p-2">
             <div className="canx-elsie-toolbar-scroll contents">
             <div
@@ -1578,13 +1652,13 @@ export function OfficeManager() {
                 </div>
                 <div>
 
-                  {!composerCollapsed && <div className="relative">
+                  {(!composerCollapsed || isMobile) && <div className="relative">
                   <Textarea
                     ref={inputRef}
                     rows={2}
                     value={draft}
                     className="canx-elsie-message min-h-[120px] max-h-[50dvh] resize-none overflow-y-auto overscroll-contain pr-16 leading-relaxed"
-                    style={{ fontSize: textSize, height: composerHeight }}
+                    style={{ fontSize: textSize, height: isMobile ? Math.max(88, Math.min(160, phoneViewport.height * 0.22)) : composerHeight }}
 
                     aria-label="Message the Office Manager"
                     onChange={(event) => {
@@ -1609,7 +1683,7 @@ export function OfficeManager() {
                     size="icon"
                     className="absolute bottom-2 right-2 h-11 w-11 rounded-full"
                     onClick={() => void send()}
-                    disabled={busy || !historyReady || !session.stepUpComplete || !token || !draft.trim()}
+                    disabled={busy || !draft.trim() || (session.stepUpComplete && !historyReady)}
                     aria-label={busy ? "Sending message" : "Send message"}
                     title={busy ? "Sending…" : "Send message"}
                   >
@@ -1626,7 +1700,7 @@ export function OfficeManager() {
                     <Button type="button" size="sm"
                       className="min-h-9 h-auto min-w-0 whitespace-normal px-2 py-2 text-xs sm:text-sm"
                       onClick={primaryVoiceAction}
-                      disabled={!session.stepUpComplete || !token || !historyReady || realtimeManager.on || realtimeManager.phase === "connecting"}>
+                      disabled={(session.stepUpComplete && !historyReady) || realtimeManager.on || realtimeManager.phase === "connecting"}>
                       <Mic className="mr-1.5 h-4 w-4 shrink-0" /> Talk to Elsie
                     </Button>
                     <Button type="button" size="sm" variant={liveVoiceMode === "direct" ? "default" : "outline"}

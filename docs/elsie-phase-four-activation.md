@@ -102,5 +102,13 @@ not assumed USD/CAD conversions. Missing, stale, conflicting or invalid inputs a
 Worker heartbeat, progress age and queue-age summaries identify stalls. The recommendations do not
 reserve funds, change permissions, start work, switch builders or send notifications. Provider adapters,
 durable telemetry/alert delivery, actual 24-hour cost measurements and owner-facing integration remain
-to be implemented and validated. CAD $20/day is not a limit or authorization. This draft has not been
-reconciled with current main or deployed; prior activation gates still apply.
+to be implemented and validated. CAD $20/day is not a limit or authorization. This draft is reconciled onto current main 7645e9f but not deployed; prior activation gates still apply.
+
+The held migration now reads and row-locks the canonical owner-scoped `office-autopilot` note
+during both claim and begin (PR #276); invalid/missing/stopped state cannot release a new job.
+A missing or stale authoritative spending reading keeps the original enrolled task queued, emits
+a single blocker observation, and allows recovery on a later eligible poll without re-enrollment.
+It does not bypass caps. The local Vitest runtime/monitor suites passed 22 tests against the
+current-main classifier. New disposable SQL tests for the canonical stop and recoverable wait
+are committed but were not executed in this session (no local PostgreSQL/PGlite runtime).
+Hosted multi-connection verification and independent review are mandatory before deployment.

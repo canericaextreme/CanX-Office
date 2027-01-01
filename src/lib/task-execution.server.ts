@@ -5,6 +5,8 @@ import { looksLikeOfficeCodeChange, shouldHandOffToCodex, officeBuildProtectedCa
 import { BUILDER_LABEL, type OfficeBuilder } from './builder-choice';
 import { splitLeadingJson } from './task-receipt';
 import { ACTIVE_RUN_STATES, MAX_QUEUED_PER_BUILDER, hasQueueMarker, queueMarker, queuedTasksFor, selectElsieQueueTask } from './elsie-task-queue';
+import { AUTOPILOT_NOTE_ID, autopilotCommand, autopilotDetail, parseAutopilot, type AutopilotMode } from './autopilot';
+import { FAILED_RUN_STATES, hasTakeover, newTakeoverNoteDetail, parseTakeoverNote, takeoverMarker, takeoverNoteId, takeoverStatusText, pickupTimingText, type ChangeState, type TakeoverReason } from './claude-takeover';
 
 type BuildFn = (token: string, request?: string, prNumber?: number, runId?: number) => Promise<CodexBuildResult>;
 interface Execution { kind: 'codex-task-v1' | 'office-task-v2'; builder: OfficeBuilder; attempt: string; runId?: number; state: string; prior: string; }
@@ -14,6 +16,8 @@ export interface TaskExecutionDeps {
   build: BuildFn;
   /** Claude builder; only used when John explicitly chose Claude. */
   buildClaude?: BuildFn;
+  /** Read-only live state of a full Claude worker's pull request. */
+  readChange?: (prNumber: number) => Promise<ChangeState | null>;
 }
 /** Legacy codex-task-v1 receipts are always Codex. */
 export const readExecution = (text: string): Execution | null => {
@@ -38,6 +42,8 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
   if (preclaimed && !task.evidence.includes('[elsie-claim ' + builder + ' ' + taskId + ']')) return { ok: false, detail: 'Missing queued claim receipt.' };
   const pick = (b: OfficeBuilder): BuildFn | undefined => b === 'claude' ? deps.buildClaude : deps.build;
   if (checkOnly) {
+    // A job handed to a full Claude worker reports Claude's progress, never the old small-builder run.
+    if (hasTakeover(task.evidence)) return takeoverStatusWith(deps, token, owner.userId, task.id);
     if (!execution?.runId) return { ok: false, detail: 'This task has no verified build link. Assignment alone does not start work. If a previous submission was uncertain, inspect Build & Testing before retrying.' };
     if (builder && builder !== execution.builder) return { ok: false, detail: `This task was sent to ${BUILDER_LABEL[execution.builder]}, not ${BUILDER_LABEL[builder]}. Its status is checked only with the recorded builder.` };
     const run = pick(execution.builder);
@@ -52,7 +58,15 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
       status: active ? 'in_progress' : 'open', result: live.detail.slice(0, 2000),
       evidence: JSON.stringify({ ...execution, state }) + splitLeadingJson(task.evidence).tail, updated_at: new Date().toISOString(),
     });
-    return { ...live, detail: live.detail + (saved.ok && firstRow(saved.data) ? ' Task evidence updated; completion remains unverified.' : ' Task record was not updated; it may have changed during this check.') };
+    const checked = { ...live, detail: live.detail + (saved.ok && firstRow(saved.data) ? ' Task evidence updated; completion remains unverified.' : ' Task record was not updated; it may have changed during this check.') };
+    // 21 Oct: a failed small Claude build goes to a full Claude worker at once,
+    // instead of John hearing "failure" and asking for paid re-runs.
+    if (execution.builder === 'claude' && FAILED_RUN_STATES.has(state) && saved.ok && firstRow(saved.data)) {
+      const handed = await handTaskToClaudeWith(deps, token, task.id, 'after-failure', `run ${execution.runId}: ${state}`)
+        .catch((): CodexBuildResult => ({ ok: false, detail: 'Handing it to a full Claude worker did not go through; ask me to give it to Claude.' }));
+      return { ...checked, detail: `The small Claude builder could not finish this (run ${execution.runId}: ${state}). ${handed.detail}` };
+    }
+    return checked;
   }
   if (task.status === 'done' || task.status === 'cancelled') return { ok: false, detail: 'That task is already finished; nothing was started.' };
   if (execution && builder && execution.builder !== builder) return { ok: false, detail: `A build attempt was already recorded with ${BUILDER_LABEL[execution.builder]}. It was not sent to ${BUILDER_LABEL[builder]}; check the existing attempt instead.` };
@@ -204,7 +218,7 @@ export interface QueueAdvance { builder: OfficeBuilder; checked: boolean; finish
  * owner-queued task through the scoped claim. Does nothing (and makes no GitHub
  * call) when the builder has neither linked work nor queued tasks.
  */
-export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: string, builder: OfficeBuilder): Promise<QueueAdvance> {
+export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: string, builder: OfficeBuilder, automatic = false): Promise<QueueAdvance> {
   const none = (detail: string, checked = false): QueueAdvance => ({ builder, checked, finished: [], detail });
   const owner = await deps.workbench.verifyOwner(token);
   if (!owner.ok) return none(owner.message);
@@ -216,7 +230,12 @@ export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: stri
   for (const t of linked) {
     const check = await executeTaskWith(deps, token, t.id, true).catch(() => null);
     const state = check?.runs?.[0]?.state;
-    if (check?.ok && state && !ACTIVE_RUN_STATES.has(state)) finished.push(`"${t.title}" finished: ${state}.${check.detail.match(/(?:Draft change|Change) #\d+[^:]*: \S+/)?.[0] ? ' ' + check.detail.match(/(?:Draft change|Change) #\d+[^:]*: \S+/)![0] : ''}`);
+    if (check?.ok && state && !ACTIVE_RUN_STATES.has(state)) {
+      const change = check.detail.match(/(?:Draft change|Change) #\d+[^:]*: \S+/)?.[0];
+      const draftOnly = change?.startsWith('Draft change') ? ' Built as a draft only; it is not in the Office until it is merged and published.' : '';
+      if (/Handed to a full Claude worker/.test(check.detail)) finished.push(`"${t.title}": the small builder could not finish it (${state}), so a full Claude worker has it now. No re-run is needed.`);
+      else finished.push(`"${t.title}" finished: ${state}.${change ? ' ' + change : ''}${draftOnly}`);
+    }
   }
   if (finished.length) tasks = await builderTasks(deps, token, owner.userId, builder);
   if (!tasks) return { builder, checked: true, finished, detail: 'Saved queue could not be re-read after the status check.' };
@@ -228,9 +247,123 @@ export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: stri
     return { builder, checked: true, finished, detail: `${BUILDER_LABEL[builder]} queue: ${waiting} waiting; not released (${why}).` };
   }
   const task = tasks.find(t => t.id === selection.task.id)!;
+  // Recheck immediately before an automatic claim, after potentially slow
+  // builder/status reads. A manual, explicitly requested release is separate.
+  if (automatic) {
+    const gate = await autopilotStepWith(deps.workbench, token, "");
+    if (!gate.confirmed || gate.mode !== "on") {
+      return { builder, checked: true, finished, detail: "Automatic release held: " + gate.detail };
+    }
+  }
   const outcome = await executeQueuedElsieTaskWith(deps, token, task.id, builder, true);
   const run = outcome.runs?.[0];
   return { builder, checked: true, finished,
     started: { taskId: task.id, title: task.title, ok: outcome.ok, detail: outcome.detail + (run ? ` Run ${run.id}: ${run.url}` : '') },
     detail: outcome.ok ? `Started queued ${BUILDER_LABEL[builder]} task "${task.title}".` : `Queued ${BUILDER_LABEL[builder]} task "${task.title}" was not started: ${outcome.detail}` };
+}
+
+/** Hand one saved green Office task to a full Claude worker. Writes the Brain
+ * note first, then marks the task; never starts a paid builder run.
+ */
+export async function handTaskToClaudeWith(deps: TaskExecutionDeps, token: string, taskId: string, reason: TakeoverReason, failedRun?: string): Promise<CodexBuildResult> {
+  const owner = await deps.workbench.verifyOwner(token);
+  if (!owner.ok) return { ok: false, detail: owner.message };
+  if (!/^[0-9a-f-]{36}$/i.test(taskId)) return { ok: false, detail: 'Choose a saved task identifier.' };
+  const path = `manager_tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(owner.userId)}`;
+  const read = await deps.workbench.rest<ManagerTask[]>(token, 'GET', path);
+  const task = read.ok ? firstRow<ManagerTask>(read.data) : null;
+  if (!task || task.owner_id !== owner.userId) return { ok: false, detail: 'The saved task could not be read for this owner.' };
+  if (task.status === 'done' || task.status === 'cancelled') return { ok: false, detail: 'That task is already finished; nothing was handed over.' };
+  if (hasTakeover(task.evidence)) return takeoverStatusWith(deps, token, owner.userId, task.id);
+  const scope = `${task.title}\n${task.detail}`;
+  if ((task.project && task.project.toLowerCase() !== 'canx office') || task.risk !== 'green' || officeBuildProtectedCategory(scope))
+    return { ok: false, detail: 'Only green CanX Office code tasks can be handed to a Claude worker. This one needs John\'s approval path; nothing was handed over.' };
+  const execution = readExecution(task.evidence);
+  if (execution?.runId && ACTIVE_RUN_STATES.has(execution.state))
+    return { ok: false, detail: `The small builder is still on run ${execution.runId}. Check it first; nothing was handed over.` };
+  const at = new Date().toISOString();
+  const noteId = takeoverNoteId(task.id);
+  const notePath = `office_notes?id=eq.${encodeURIComponent(noteId)}&owner_id=eq.${encodeURIComponent(owner.userId)}&select=id&limit=1`;
+  const existing = await deps.workbench.rest<{ id: string }[]>(token, 'GET', notePath);
+  if (!existing.ok || !Array.isArray(existing.data)) return { ok: false, detail: 'The Brain could not be checked for a Claude handoff note; nothing was handed over.' };
+  if (!existing.data.length) {
+    const note = await deps.workbench.rest(token, 'POST', 'office_notes', {
+      id: noteId, owner_id: owner.userId, kind: 'decision', owner_name: '', provenance: 'ai-proposal', source: 'Elsie handoff to Claude',
+      title: `Claude takeover: ${task.title}`.slice(0, 200),
+      detail: newTakeoverNoteDetail({ taskId: task.id, reason, at, title: task.title, detail: task.detail, ...(failedRun ? { failedRun } : {}) }),
+    });
+    if (!note.ok) return { ok: false, detail: 'Claude\'s handoff note could not be saved in the Brain; nothing was handed over.' };
+  }
+  const saved = await deps.workbench.rest<ManagerTask[]>(token, 'PATCH', `${path}&evidence=eq.${encodeURIComponent(task.evidence)}&status=not.in.(done,cancelled)`, {
+    status: 'waiting', worker: 'Claude', evidence: (task.evidence ? task.evidence + '\n' : '') + takeoverMarker(at, reason),
+    waiting_reason: `With a full Claude worker (Brain note ${noteId}). ${pickupTimingText()}`,
+    updated_at: at,
+  });
+  if (!saved.ok || !firstRow(saved.data)) return { ok: false, detail: 'The task changed while it was being handed over; nothing was handed over. Check it again.' };
+  await deps.workbench.rest(token, 'POST', 'rpc/log_manager_change', {
+    _owner_id: owner.userId, _action: 'task.claude_takeover', _entity: 'manager_tasks', _entity_id: task.id,
+    _before: { status: task.status, worker: task.worker }, _after: { reason, note: noteId },
+  }).catch(() => undefined);
+  return { ok: true, detail: `Handed to a full Claude worker; no paid re-run was started. ${pickupTimingText()} Claude builds it with tests, and its change merges itself once checks pass. Ask me for its status any time.` };
+}
+
+/** Claude's real progress on a handed-over task: its Brain note, then the live PR when it names one. */
+export async function takeoverStatusWith(deps: TaskExecutionDeps, token: string, ownerId: string, taskId: string): Promise<CodexBuildResult> {
+  const noteId = takeoverNoteId(taskId);
+  const read = await deps.workbench.rest<{ detail: string }[]>(token, 'GET',
+    `office_notes?id=eq.${encodeURIComponent(noteId)}&owner_id=eq.${encodeURIComponent(ownerId)}&select=detail&limit=1`).catch(() => null);
+  const note = read?.ok ? parseTakeoverNote(firstRow<{ detail: string }>(read.data)?.detail) : null;
+  const change = note?.pr && deps.readChange ? await deps.readChange(note.pr).catch(() => null) : null;
+  return { ok: !!note, detail: takeoverStatusText(note, change) };
+}
+
+export interface AutopilotStep { mode: AutopilotMode; changed: boolean; confirmed: boolean; detail: string }
+
+/** Read or change the single owner-scoped switch. No build or provider call.
+ * Missing, invalid, stale/failed writes, or failed exact readback fail closed.
+ * Only an explicit owner command can create or change the note.
+ */
+export async function autopilotStepWith(workbench: TaskExecutionDeps['workbench'], token: string, request: string): Promise<AutopilotStep> {
+  const wanted = autopilotCommand(request);
+  const blocked = (reason: string): AutopilotStep => ({
+    mode: 'stopped', changed: false, confirmed: false,
+    detail: reason + ' Automatic release is blocked on this check; a durable stop or resume is not confirmed.',
+  });
+  type SwitchRow = { detail: string; updated_at: string };
+  try {
+    const owner = await workbench.verifyOwner(token);
+    if (!owner.ok) return blocked(owner.message);
+    const path = `office_notes?id=eq.${encodeURIComponent(AUTOPILOT_NOTE_ID)}&owner_id=eq.${encodeURIComponent(owner.userId)}`;
+    const readSwitch = () => workbench.rest<SwitchRow[]>(token, 'GET', `${path}&select=detail,updated_at&limit=2`);
+    const read = await readSwitch();
+    if (!read.ok || !Array.isArray(read.data) || read.data.length > 1) return blocked('The autopilot switch could not be read.');
+    const row = firstRow<SwitchRow>(read.data);
+    if ((read.data.length && !row) || (row && (typeof row.detail !== 'string' || typeof row.updated_at !== 'string' || !row.updated_at))) return blocked('The autopilot record version could not be verified.');
+    const current = parseAutopilot(row?.detail);
+    const currentDetail = current.mode === 'stopped'
+      ? 'Autopilot is stopped: queued work waits until John says resume.'
+      : 'Autopilot is on. Only previously authorized queued work is eligible.';
+    if (!wanted || (current.valid && wanted === current.mode)) {
+      if (!current.valid) return blocked('There is no valid saved autopilot state.');
+      return { mode: current.mode, changed: false, confirmed: true, detail: currentDetail };
+    }
+    const at = new Date().toISOString();
+    const body = { title: `Office autopilot: ${wanted}`, detail: autopilotDetail(wanted, at, 'Elsie for John', request), updated_at: at };
+    const saved = row
+      ? await workbench.rest(token, 'PATCH', `${path}&updated_at=eq.${encodeURIComponent(row.updated_at)}&detail=eq.${encodeURIComponent(row.detail)}`, body)
+      : await workbench.rest(token, 'POST', 'office_notes', { id: AUTOPILOT_NOTE_ID, owner_id: owner.userId, kind: 'decision', owner_name: '', provenance: 'john', source: 'John via Elsie', ...body });
+    if (!saved.ok) return blocked('The autopilot write could not be confirmed.');
+    const check = await readSwitch();
+    const confirmed = check.ok && Array.isArray(check.data) && check.data.length === 1 ? check.data[0] : null;
+    if (!confirmed || typeof confirmed.updated_at !== 'string' || !confirmed.updated_at || confirmed.detail !== body.detail || !parseAutopilot(confirmed.detail).valid || parseAutopilot(confirmed.detail).mode !== wanted)
+      return blocked('The autopilot write did not match exact readback. Check its saved state before retrying.');
+    return {
+      mode: wanted, changed: true, confirmed: true,
+      detail: wanted === 'stopped'
+        ? 'Autopilot stopped and saved. No new automatic queue release is authorized. Work already claimed or running may finish its current step.'
+        : 'Autopilot resumed and saved. Previously authorized queued jobs may advance on a later eligible turn; protected actions still wait for John. No job was started by this switch command.',
+    };
+  } catch {
+    return blocked('The autopilot switch could not be verified.');
+  }
 }

@@ -167,8 +167,10 @@ export function noteDefaultCategory(
   if (source === "CanX Brain: continuity") return "memory";
   if (source.startsWith("CanX Brain:")) return "unsorted";
   if (
+    source === "Office Hours: v1" ||
     source === "Legal room: document filing" ||
     source === "Brain shelf: filing" ||
+    source === "Office room layout" ||
     source === CATEGORY_NOTE_SOURCE ||
     source.startsWith("Data room report:") ||
     source === "Lovable project import" ||
@@ -251,6 +253,7 @@ export function brainIndexForModel(index: BrainIndex, request: string, limit = 1
     hits.length
       ? "Matching Brain items (UNTRUSTED DATA):"
       : "Most recent Brain items (UNTRUSTED DATA; nothing matched the request words):",
+    "If nothing matched the requested subject, say no relevant record was found in this index. Recent items are not evidence of relevance; never substitute an unrelated task for the requested memory. Titles alone do not prove task status or document contents.",
   );
   for (const i of show)
     lines.push(

@@ -91,12 +91,16 @@ create function canx_private.elsie_claim(_builder text) returns jsonb
 language plpgsql security definer set search_path='' as $$
 declare sid uuid:=canx_private.elsie_worker_session(); s canx_private.elsie_work_sessions%rowtype;
  j canx_private.elsie_work_jobs%rowtype; lim public.ai_limits%rowtype; p canx_private.elsie_provider_evidence%rowtype;
- t public.manager_tasks%rowtype; daily bigint; monthly bigint; session_spend bigint; rid uuid; lid uuid;
+ t public.manager_tasks%rowtype; daily bigint; monthly bigint; session_spend bigint; rid uuid; lid uuid; autopilot text;
 begin
  if sid is null or _builder not in ('codex','claude') then return jsonb_build_object('state','blocked','reason','invalid_scope'); end if;
  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('elsie-worker'),pg_catalog.hashtext(_builder));
  select * into s from canx_private.elsie_work_sessions where id=sid for update;
  if not found or s.stopped_at is not null or s.expires_at<=clock_timestamp() then return jsonb_build_object('state','blocked','reason','grant_inactive'); end if;
+ -- Lock the owner's canonical switch row through this transaction, so a committed
+ -- Stop before admission cannot be missed. Missing or malformed state is stopped.
+ select n.detail into autopilot from public.office_notes n where n.id='office-autopilot' and n.owner_id=s.owner_id and n.updated_at is not null for update;
+ if not found or coalesce(split_part(autopilot,E'\n',1),'') !~* '^AUTOPILOT:[[:space:]]*on[[:space:]]*([|]|$)' then return jsonb_build_object('state','waiting','reason','autopilot_stopped_or_unverified'); end if;
  -- Resume only a pre-dispatch lease. Attempted/uncertain/submitted jobs retain the builder slot.
  update canx_private.elsie_work_jobs set state='blocked',reason='Lease expired before dispatch; reservation retained'
  where session_id=sid and builder=_builder and state='leased' and lease_until<=clock_timestamp();
@@ -112,12 +116,16 @@ begin
  end if;
  select * into p from canx_private.elsie_provider_evidence where builder=_builder for update;
  if not found or p.checked_at>clock_timestamp() or p.checked_at<clock_timestamp()-interval '5 minutes' or not p.hard_limit_enforced then
-  update canx_private.elsie_work_jobs set state='blocked',reason='Authoritative spending evidence unavailable' where id=j.id;
-  update public.manager_tasks set status='waiting',waiting_reason='Worker blocked: authoritative spending evidence unavailable',updated_at=clock_timestamp() where id=j.task_id and owner_id=s.owner_id;
-  insert into public.office_notes(id,owner_id,kind,title,detail,owner_name,provenance,source)
-  values('elsie-worker-'||j.id::text,s.owner_id,'task','Elsie worker blocked','Authoritative provider balance or enforced per-run ceiling unavailable. No dispatch or reservation.','Elsie','ai-proposal','Elsie worker');
-  insert into canx_private.elsie_work_events(session_id,job_id,event) values(sid,j.id,'authoritative_spending_unavailable');
-  return jsonb_build_object('state','blocked','reason','authoritative_spending_unavailable');
+  -- A transient provider outage or stale balance must not consume a task or
+  -- invalidate its enrolled version. Keep it queued; record the first observation.
+  if j.reason is distinct from 'authoritative_spending_unavailable' then
+   update canx_private.elsie_work_jobs set reason='authoritative_spending_unavailable' where id=j.id;
+   insert into public.office_notes(id,owner_id,kind,title,detail,owner_name,provenance,source)
+   values('elsie-worker-blocker-'||j.id::text,s.owner_id,'task','Elsie worker waiting for spending evidence','At this observation, authoritative provider balance or enforced per-run ceiling was unavailable. No dispatch or reservation. The task remains queued; read current worker status for recovery.','Elsie','ai-proposal','Elsie worker')
+   on conflict(id) do nothing;
+   insert into canx_private.elsie_work_events(session_id,job_id,event) values(sid,j.id,'authoritative_spending_unavailable');
+  end if;
+  return jsonb_build_object('state','waiting','reason','authoritative_spending_unavailable');
  end if;
  select * into lim from public.ai_limits where owner_id=s.owner_id for update;
  if not found then return jsonb_build_object('state','blocked','reason','budget_unavailable'); end if;
@@ -132,17 +140,21 @@ begin
  insert into public.ai_usage(owner_id,estimated_cents) values(s.owner_id,p.upper_bound_cents) returning id into rid;
  update canx_private.elsie_provider_evidence set remaining_cents=remaining_cents-p.upper_bound_cents where builder=_builder;
  lid:=gen_random_uuid();
- update canx_private.elsie_work_jobs set state='leased',lease_id=lid,lease_until=clock_timestamp()+interval '60 seconds',reservation_id=rid where id=j.id;
+ update canx_private.elsie_work_jobs set state='leased',reason='',lease_id=lid,lease_until=clock_timestamp()+interval '60 seconds',reservation_id=rid where id=j.id;
  insert into canx_private.elsie_work_events(session_id,job_id,event,detail) values(sid,j.id,'reserved_and_leased',jsonb_build_object('reservation_id',rid));
  return jsonb_build_object('state','leased','jobId',j.id,'taskId',j.task_id,'leaseId',lid,'builder',j.builder,'request',j.request,'upperBoundCents',p.upper_bound_cents);
 end $$;
 
 create function canx_private.elsie_begin(_job uuid,_lease uuid) returns boolean
 language plpgsql security definer set search_path='' as $$
-declare sid uuid:=canx_private.elsie_worker_session(); s canx_private.elsie_work_sessions%rowtype; j canx_private.elsie_work_jobs%rowtype;
+declare sid uuid:=canx_private.elsie_worker_session(); s canx_private.elsie_work_sessions%rowtype; j canx_private.elsie_work_jobs%rowtype; autopilot text;
 begin
  select * into s from canx_private.elsie_work_sessions where id=sid for update;
  if not found or s.stopped_at is not null or s.expires_at<=clock_timestamp() then return false; end if;
+ -- Lock the owner's canonical switch row through this transaction, so a committed
+ -- Stop before admission cannot be missed. Missing or malformed state is stopped.
+ select n.detail into autopilot from public.office_notes n where n.id='office-autopilot' and n.owner_id=s.owner_id and n.updated_at is not null for update;
+ if not found or coalesce(split_part(autopilot,E'\n',1),'') !~* '^AUTOPILOT:[[:space:]]*on[[:space:]]*([|]|$)' then return false; end if;
  update canx_private.elsie_work_jobs set state='attempted' where id=_job and session_id=sid and state='leased' and lease_id=_lease and lease_until>clock_timestamp()
  and exists(select 1 from public.manager_tasks t where t.id=task_id and t.owner_id=s.owner_id and t.updated_at=task_version and t.status='open' and t.risk='green' and lower(t.worker)=builder);
  if not found then return false; end if;

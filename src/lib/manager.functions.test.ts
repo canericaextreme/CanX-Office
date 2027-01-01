@@ -1,3 +1,4 @@
+import { directBuildRefusal, isDirectBuildCommand } from "./builder-choice";
 import { describe, expect, it, vi } from "vitest";
 import {
   computeManagerStatusWith,
@@ -33,7 +34,7 @@ function deps(overrides: Partial<ManagerDeps> = {}): ManagerDeps {
   };
 }
 
-const CHAT = { accessToken: "t", messages: [{ role: "user" as const, content: "hello" }] };
+const CHAT = { accessToken: "t", messages: [{ role: "user" as const, content: "Explain how the Office works." }] };
 
 describe("access control — no paid call without a verified owner", () => {
   it("preserves the executable tools and code-change flag through argument filtering", () => {
@@ -463,6 +464,7 @@ describe("live office context replaces anything the browser sends", () => {
       "check_elsie_queue",
       "execute_task",
       "check_task_execution",
+      "hand_to_claude_worker",
       "check_codex_builds",
       "check_claude_builds",
       // Google Drive (selected-files scope; no delete action exists).
@@ -475,9 +477,18 @@ describe("live office context replaces anything the browser sends", () => {
       "create_task",
       "assign_task",
       "verify_task",
+      // Work Board sorting (31 Oct): edit, archive/restore, find, refile. No delete tool.
+      "update_task",
+      "archive_task",
+      "restore_task",
+      "sweep_stale_tasks",
+      "find_saved_items",
+      "move_saved_item",
+      "file_on_brain_shelf",
       "request_approval",
       "log_change",
       "save_brain_note",
+      "run_pretrip",
       "handoff_to_chatgpt_text",
       "second_eyes_review",
       // Read-only room-worker consultation; still an exact, closed list.
@@ -544,7 +555,7 @@ describe("Astra reply repair", () => {
       if (url.endsWith("/manager_tasks")) return Response.json([{ id: "task-1", title: "Input test", status: "open" }], { status: taskStatus });
       return Response.json({});
     }) as unknown as typeof fetch;
-    try { return await runManagerChatWith(deps({ verifyOwner: async () => OWNER, fetchImpl, settle }), CHAT); }
+    try { return await runManagerChatWith(deps({ verifyOwner: async () => OWNER, fetchImpl, settle }), { ...CHAT, messages: [{ role: "user", content: "Save a reminder to call the supplier." }] }); }
     finally { vi.unstubAllEnvs(); }
   };
 
@@ -670,5 +681,214 @@ describe("ChatGPT writing action dispatch", () => {
       expect(row.status).toBe("open"); expect(row.evidence).toContain("resp-integration");
       expect(writingCalls).toBe(1); expect(build).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+});
+
+describe("deterministic explicit builder command routing", () => {
+  it("recognizes a spoken direct Codex build instruction without relying on model tool choice", () => {
+    const request = "Elsie, start a new Codex build to repair task routing.";
+    expect(isDirectBuildCommand(request)).toBe(true);
+    expect(directBuildRefusal(request, "codex")).toBeNull();
+  });
+  it("recognizes a direct owner instruction after a spoken lead-in", () => {
+    const request = "Okay, Elsie, start a new Codex build to repair routine Brain note authorization.";
+    expect(isDirectBuildCommand(request)).toBe(true);
+    expect(directBuildRefusal(request, "codex")).toBeNull();
+  });
+  it("does not treat builder status inspections as new builds", () => {
+    expect(isDirectBuildCommand("Check the Codex build status.")).toBe(false);
+    expect(isDirectBuildCommand("Please check the task status.")).toBe(false);
+  });
+  it("retains a read-only stop against starting a build", () => {
+    const request = "Elsie, start a new Codex build to repair task routing. Do not start a build.";
+    expect(directBuildRefusal(request, "codex")).not.toBeNull();
+  });
+});
+
+
+describe("Research document context handoff", () => {
+  it("passes the current room and extracted evidence into the existing assistant prompt", async () => {
+    const readDocuments = vi.fn(async () => ({ text: "PDF EVIDENCE physical page 3", sources: ["Manuscript.pdf page 3"], gaps: [] }));
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text: "Read page 3." }] }] }), { status: 200 }));
+    await runManagerChatWith(deps({ verifyOwner: async () => OWNER, readDocuments, fetchImpl: fetchImpl as unknown as typeof fetch }), { ...CHAT, currentRoute: "/research" });
+    expect(readDocuments).toHaveBeenCalledWith("t", "Explain how the Office works.", "", "/research");
+    expect(JSON.stringify(fetchImpl.mock.calls)).toContain("PDF EVIDENCE physical page 3");
+  });
+  it("does not read documents when existing owner verification denies access", async () => {
+    const readDocuments = vi.fn();
+    await runManagerChatWith(deps({ readDocuments }), { ...CHAT, currentRoute: "/research" });
+    expect(readDocuments).not.toHaveBeenCalled();
+  });
+});
+
+describe("Work Board sorting tools (31 Oct)", () => {
+  async function call(name: string, args: Record<string, unknown>, rows: Record<string, unknown[]>, extra: Partial<ManagerDeps> = {}) {
+    vi.stubEnv("CANX_SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("CANX_SUPABASE_PUBLISHABLE_KEY", "test-key");
+    const writes: Array<{ method: string; url: string; body: unknown }> = [];
+    const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/v1/models/")) return new Response("{}");
+      if (url.includes("/v1/responses")) return Response.json({ output: [{ type: "function_call", name, arguments: JSON.stringify(args) }] });
+      const method = init?.method ?? "GET";
+      const table = url.split("/rest/v1/")[1]?.split("?")[0] ?? "";
+      if (method !== "GET") writes.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (method === "PATCH") return Response.json([{ ...(rows[table]?.[0] as object), ...JSON.parse(String(init?.body)) }]);
+      return Response.json(method === "GET" ? rows[table] ?? [] : {});
+    }) as unknown as typeof fetch;
+    try { return { reply: await runManagerChatWith(deps({ verifyOwner: async () => OWNER, fetchImpl, ...extra }), { accessToken: "t", messages: [{ role: "user", content: "Sort the work board please" }] }), writes }; }
+    finally { vi.unstubAllEnvs(); }
+  }
+  const task = { id: "t1", owner_id: "u1", title: "Old review", status: "open", result: "", project: "" };
+
+  it("archives a task through Elsie without deleting anything", async () => {
+    const { reply, writes } = await call("archive_task", { task_id: "t1", reason: "Duplicate" }, { manager_tasks: [task] });
+    expect(reply.actionResults).toEqual([expect.objectContaining({ name: "archive_task", status: "done", detail: expect.stringContaining("Nothing was deleted") })]);
+    expect(writes.some(w => w.method === "DELETE")).toBe(false);
+    expect(writes.find(w => w.method === "PATCH")!.body).toMatchObject({ status: "cancelled" });
+  });
+
+  it("edits a task's project and status, and logs both sides", async () => {
+    const { reply, writes } = await call("update_task", { task_id: "t1", project: "Safe Highways", status: "in_progress" }, { manager_tasks: [task] });
+    expect(reply.actionResults).toEqual([expect.objectContaining({ name: "update_task", status: "done", detail: expect.stringContaining("project Safe Highways") })]);
+    expect(writes.find(w => w.method === "PATCH")!.body).toMatchObject({ project: "Safe Highways", status: "in_progress" });
+    expect(writes.find(w => w.url.endsWith("rpc/log_manager_change"))!.body).toMatchObject({ _before: { project: "", status: "open" }, _after: { project: "Safe Highways", status: "in_progress" } });
+  });
+
+  it("sweeps stale in-progress tasks to Waiting in one call, never archiving or deleting", async () => {
+    const stale = { ...task, status: "in_progress", worker: "ChatGPT", updated_at: "2026-01-01T00:00:00Z" };
+    const { reply, writes } = await call("sweep_stale_tasks", {}, { manager_tasks: [stale] });
+    expect(reply.actionResults).toEqual([expect.objectContaining({ name: "sweep_stale_tasks", status: "done", detail: expect.stringContaining("from In progress to Waiting") })]);
+    expect(writes.some(w => w.method === "DELETE")).toBe(false);
+    expect(writes.find(w => w.method === "PATCH")!.body).toMatchObject({ status: "waiting" });
+  });
+
+  it("will not change the status of a finished task without restore_task", async () => {
+    const { reply, writes } = await call("update_task", { task_id: "t1", status: "open" }, { manager_tasks: [{ ...task, status: "done" }] });
+    expect(reply.actionResults).toEqual([expect.objectContaining({ status: "stopped", detail: expect.stringContaining("restore_task") })]);
+    expect(writes).toEqual([]);
+  });
+
+  it("files a note on a Brain shelf through the shared shelf save", async () => {
+    const fileOnShelf = vi.fn(async () => ({ ok: true, detail: "Filed on the Rulebook shelf." }));
+    const { reply } = await call("file_on_brain_shelf", { kind: "note", item_id: "canx-brain-rule-1", shelf: "rulebook" }, {}, { fileOnShelf });
+    expect(fileOnShelf).toHaveBeenCalledWith("t", "u1", "note:canx-brain-rule-1", "rulebook");
+    expect(reply.actionResults).toEqual([expect.objectContaining({ name: "file_on_brain_shelf", status: "done" })]);
+  });
+
+  it("drops a Finance destination before any write", () => {
+    expect(sanitizeToolArgs("move_saved_item", '{"kind":"link","item_id":"l1","room":"finance"}')).toEqual({ kind: "link", item_id: "l1" });
+  });
+});
+
+
+describe("Elsie restricted Brain save dispatch", () => {
+  it.each([
+  "Elsie, create a new record in the CanX Brain titled Communication Test, containing the words \"Elsie memory test successful.\" Then retrieve that record and show me its unique record ID. Do not start a build.",
+  "Elsie, execute the save_brain_note action now. Title: Communication Test. Content: Elsie memory test successful. Retrieve the saved record and return its unique record ID. No build or additional paid API request is authorized."
+])("saves and rereads only the requested Brain note: %s", async (content) => {
+    vi.stubEnv("CANX_SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("CANX_SUPABASE_PUBLISHABLE_KEY", "test-key");
+    const records: Record<string, unknown>[] = [];
+    const writes: string[] = [];
+    const runBuild = vi.fn();
+    const advanceBuilderQueue = vi.fn();
+    const provider = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/v1/models/")) return Response.json({});
+      if (url.includes("/v1/responses")) return Response.json({ output: [
+        { type: "function_call", name: "save_brain_note", arguments: JSON.stringify({ title: "Communication Test", content: "Elsie memory test successful." }) },
+        { type: "function_call", name: "start_codex_build", arguments: "{}" },
+        { type: "function_call", name: "second_eyes_review", arguments: JSON.stringify({ subject: "Unrequested review", primary_recommendation: "test", question: "test" }) },
+        { type: "function_call", name: "create_task", arguments: JSON.stringify({ title: "Unrequested task" }) },
+      ] });
+      const method = init?.method ?? "GET";
+      if (method !== "GET") writes.push(url);
+      if (url.includes("/rest/v1/office_notes")) {
+        if (method === "POST") records.push(JSON.parse(String(init?.body)));
+        return Response.json(records);
+      }
+      return Response.json([]);
+    });
+    try {
+      const reply = await runManagerChatWith(deps({
+        verifyOwner: async () => OWNER, fetchImpl: provider as unknown as typeof fetch,
+        runBuild, advanceBuilderQueue,
+      }), { accessToken: "t", messages: [{ role: "user", content }] });
+      expect(reply.actionResults).toEqual([
+        expect.objectContaining({ name: "save_brain_note", status: "done", detail: expect.stringContaining("saved and read back") }),
+        expect.objectContaining({ name: "start_codex_build", status: "stopped" }),
+        expect.objectContaining({ name: "second_eyes_review", status: "stopped" }),
+        expect.objectContaining({ name: "create_task", status: "stopped" }),
+      ]);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ owner_id: "u1", title: "Communication Test", detail: "Elsie memory test successful." });
+      expect(writes).toEqual([expect.stringContaining("/rest/v1/office_notes")]);
+      expect(runBuild).not.toHaveBeenCalled();
+      expect(advanceBuilderQueue).not.toHaveBeenCalled();
+      expect(provider.mock.calls.filter(([url]) => String(url).includes("/v1/responses"))).toHaveLength(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
+
+describe("owner autopilot controls before the AI and queue", () => {
+  type SwitchRow = { detail: string; updated_at: string };
+  function switchFixture(initial: SwitchRow[] = [], failRead = false) {
+    let rows = [...initial];
+    const rest = vi.fn(async (_token: string, method: string, _path: string, body?: Record<string, unknown>) => {
+      if (method === "GET") return failRead ? { ok: false } : { ok: true, data: rows };
+      rows = [{ detail: String(body?.["detail"]), updated_at: String(body?.["updated_at"]) }];
+      return { ok: true, data: rows };
+    });
+    const advanceBuilderQueue = vi.fn(async (builder: "claude" | "codex") => ({ builder, checked: true, finished: [], detail: "Queue checked" }));
+    const reserve = vi.fn(async () => ({ allowed: true as const, reservationId: "r1", remainingToday: 10 }));
+    const fetchImpl = vi.fn(async (input: unknown) => String(input).includes("/v1/models/")
+      ? Response.json({}) : Response.json({ output_text: "Routine answer." }));
+    const manager = deps({ verifyOwner: async () => OWNER, workbenchRest: rest as unknown as NonNullable<ManagerDeps["workbenchRest"]>,
+      advanceBuilderQueue, queueAutoAdvance: true, reserve, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const send = (content: string) => runManagerChatWith(manager, { accessToken: "t", messages: [{ role: "user", content }] });
+    return { manager, send, rest, reserve, fetchImpl, advanceBuilderQueue };
+  }
+  const on = { detail: "AUTOPILOT: on", updated_at: "2026-10-21T15:00:00Z" };
+
+  it("stops, reads back, and holds later ordinary turns; resume does not start work in that turn", async () => {
+    const f = switchFixture([on]);
+    expect(await f.send("Stop everything")).toMatchObject({ ok: true, provider: "none", text: expect.stringContaining("Autopilot stopped and saved") });
+    expect(f.rest.mock.calls.map(c => c[1])).toEqual(["GET", "PATCH", "GET"]);
+    expect(f.reserve).not.toHaveBeenCalled();
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    expect(await f.send("Check autopilot status")).toMatchObject({ ok: true, text: expect.stringContaining("Autopilot is stopped") });
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    const callsBeforeResume = f.fetchImpl.mock.calls.length;
+    expect(await f.send("Resume work")).toMatchObject({ ok: true, provider: "none", text: expect.stringContaining("Autopilot resumed and saved") });
+    expect(f.fetchImpl.mock.calls).toHaveLength(callsBeforeResume);
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ initial: [], failRead: false }, { initial: [on], failRead: true }, { initial: [{ ...on, detail: "AUTOPILOT: unknown" }], failRead: false }])("does not advance either builder when missing/invalid/unreadable: %j", async ({ initial, failRead }) => {
+    const f = switchFixture(initial, failRead);
+    await f.send("What is the Office project plan");
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+    expect(f.rest.mock.calls.every(c => c[1] === "GET")).toBe(true);
+  });
+
+  it("reports an unconfirmed stop without a paid call or queue release", async () => {
+    const f = switchFixture([on], true);
+    expect(await f.send("Stop everything")).toMatchObject({ ok: false, provider: "none", actionResults: [expect.objectContaining({ name: "office_autopilot", status: "stopped" })], detail: expect.stringContaining("not confirmed") });
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
+  });
+
+  it("does not write or call any provider for a stop without owner verification", async () => {
+    const f = switchFixture([on]);
+    const reply = await runManagerChatWith({ ...f.manager, verifyOwner: async () => deny("mfa_required") }, { accessToken: "t", messages: [{ role: "user", content: "Stop everything" }] });
+    expect(reply.ok).toBe(false);
+    expect(f.rest).not.toHaveBeenCalled();
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect(f.advanceBuilderQueue).not.toHaveBeenCalled();
   });
 });

@@ -20,6 +20,7 @@ async function fixture(dataDir){
  create table public.office_notes(id text primary key,owner_id uuid,kind text check(kind in ('task','decision')),title text,detail text check(length(detail)<=2000),owner_name text,provenance text check(provenance in ('john','ai-proposal','sample')),source text,updated_at timestamptz default now());
  insert into auth.users values('${owner}');
  insert into public.ai_limits values('${owner}',10,100,500,1000);
+ insert into public.office_notes(id,owner_id,kind,title,detail) values('office-autopilot','${owner}','decision','Office autopilot','AUTOPILOT: on | UPDATED: test');
  insert into public.manager_tasks(id,owner_id,title,detail,status,risk,project,worker,evidence) values
  ('${task}','${owner}','Fix the Office button','Make the button readable','open','green','CanX Office','claude','[elsie-queue claude 2026-10-20T00:00:00.000Z]'),
  ('${task2}','${owner}','Fix the Office label','Make the label readable','open','green','CanX Office','claude','[elsie-queue claude 2026-10-20T00:00:00.000Z]');`);
@@ -39,13 +40,17 @@ test('migration parses; grant requires direct owner MFA; narrow role has no tabl
  await f.identity({role:'authenticated',elsie_session:owner});await assert.rejects(f.claim(),/Scoped worker/);
  }finally{await f.db.close();}
 });
-test('missing authoritative credit blocks with a durable event and no reservation',async()=>{
+test('missing authoritative credit waits with a durable event and no reservation, then recovers',async()=>{
  const f=await fixture();try{const sid=await f.enroll();await f.worker(sid);
- assert.equal((await f.claim()).reason,'authoritative_spending_unavailable');
+ const first=await f.claim();assert.equal(first.state,'waiting');assert.equal(first.reason,'authoritative_spending_unavailable');
+ assert.equal((await f.claim()).state,'waiting');
  assert.equal((await f.db.query('select count(*)::int as n from public.ai_usage')).rows[0].n,0);
- assert.match((await f.db.query('select detail from public.office_notes')).rows[0].detail,/No dispatch/);
- assert.equal((await f.db.query("select count(*)::int as n from public.manager_tasks where status='waiting'")).rows[0].n,1);
+ assert.match((await f.db.query("select detail from public.office_notes where id like 'elsie-worker-blocker-%'")).rows[0].detail,/No dispatch/);
+ assert.equal((await f.db.query("select count(*)::int as n from public.manager_tasks where status='open'")).rows[0].n,2);
  assert.equal((await f.db.query("select count(*)::int as n from canx_private.elsie_work_events where event='authoritative_spending_unavailable'")).rows[0].n,1);
+ await f.budget();const j=await f.claim();assert.equal(j.state,'leased');assert([task,task2].includes(j.taskId));
+ assert.equal((await f.db.query('select public.elsie_worker_begin($1,$2) as ok',[j.jobId,j.leaseId])).rows[0].ok,true);
+ await f.db.query('select public.elsie_worker_receipt($1,123)',[j.jobId]);
  }finally{await f.db.close();}
 });
 test('one builder slot, one committed attempt, uncertain outcome cannot be redispatched',async()=>{
@@ -65,13 +70,27 @@ test('owner stop immediately denies begin, while a recorded run can still reconc
  assert.equal((await f.claim()).reason,'grant_inactive');
  }finally{await f.db.close();}
 });
+test('canonical global Stop fences claim and begin, and missing or malformed state fails closed',async()=>{
+ const f=await fixture();try{const sid=await f.enroll();await f.budget();await f.worker(sid);
+ await f.db.exec("update public.office_notes set detail='AUTOPILOT: stopped' where id='office-autopilot'");
+ assert.equal((await f.claim()).reason,'autopilot_stopped_or_unverified');
+ await f.db.exec("update public.office_notes set detail='AUTOPILOT: on' where id='office-autopilot'");
+ const j=await f.claim();assert.equal(j.state,'leased');
+ await f.db.exec("update public.office_notes set detail='AUTOPILOT: stopped' where id='office-autopilot'");
+ assert.equal((await f.db.query('select public.elsie_worker_begin($1,$2) as ok',[j.jobId,j.leaseId])).rows[0].ok,false);
+ await f.db.exec("update public.office_notes set detail='unverified' where id='office-autopilot'");
+ assert.equal((await f.claim()).reason,'autopilot_stopped_or_unverified');
+ await f.db.exec("delete from public.office_notes where id='office-autopilot'");
+ assert.equal((await f.claim()).reason,'autopilot_stopped_or_unverified');
+ }finally{await f.db.close();}
+});
 test('a terminal build records Work Board and Brain evidence, then advances without repeating the first task',async()=>{
  const f=await fixture();try{const sid=await f.enroll();await f.budget();await f.worker(sid);const j=await f.claim();
  await f.db.query('select public.elsie_worker_begin($1,$2)',[j.jobId,j.leaseId]);
  await f.db.query('select public.elsie_worker_receipt($1,123)',[j.jobId]);
  await f.db.query("select public.elsie_worker_reconcile($1,123,'success')",[j.jobId]);
  assert.equal((await f.db.query('select status from public.manager_tasks where id=$1',[j.taskId])).rows[0].status,'waiting');
- assert.match((await f.db.query('select detail from public.office_notes')).rows[0].detail,/Not a live-release/);
+ assert.match((await f.db.query('select detail from public.office_notes where id like \'elsie-worker-%\'')).rows[0].detail,/Not a live-release/);
  const next=await f.claim();assert.equal(next.state,'leased');assert.notEqual(next.taskId,j.taskId);
  await assert.rejects(f.db.query("select public.elsie_worker_reconcile($1,123,'success')",[j.jobId]),/unavailable/);
  }finally{await f.db.close();}

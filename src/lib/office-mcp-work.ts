@@ -38,6 +38,9 @@ const tool = (name: string, description: string, inputSchema: unknown, readOnly 
   },
 });
 export const OFFICE_WORK_TOOLS = [
+  tool('run_elsie_text_task',
+    'Run one phase of an explicitly requested internal writing task through Elsie, an Office API worker, and Elsie result reporting. Saves each phase to Brain with readback. Call again with IDENTICAL arguments only when continue=true. A claimed/unknown phase is never replayed. No builds, general tools, unattended execution or native-chat synchronization. Requires exact open green Office Manager task, Brain request and active standing rule. Read the returned Brain record independently before reporting completion.',
+    schema({requestId:{type:'string',format:'uuid'},taskId:{type:'string',format:'uuid'},specNoteId:{type:'string',maxLength:100},ruleId:{type:'string',format:'uuid'},colleague:{type:'string',enum:['claude','chatgpt']},instruction:{type:'string',minLength:10,maxLength:2000}},['requestId','taskId','specNoteId','ruleId','colleague','instruction']),false),
   tool(
     "read_office_records",
     "Read saved owner records, including private records, Brain notes and memory, room files, knowledge content, tasks, Finance and the Brain work logbook (office_work_events: every move of work between rooms and stages, newest first, read-only). Follow nextOffset to read remaining records. Versions are required for updates.",
@@ -53,7 +56,7 @@ export const OFFICE_WORK_TOOLS = [
   ),
   tool(
     "write_office_record",
-    "Create or update Office notes, Brain memory, tasks, links, discussion documents or Finance document keys. Use the current owner instruction. Update requires the exact version from read_office_records; Finance merges document keys. Code/setup changes use submit_office_build.",
+    "Create or update Office notes, Brain memory, tasks, links, discussion documents or Finance document keys. Use the current owner instruction. Update requires the exact version from read_office_records; Finance merges document keys. Latest handoff notes require the brain-handoff-v1 JSON detail described at initialization; completion requires verified readback of job history and latest. Pending receipts never mean complete. Code/setup changes use submit_office_build.",
     schema(
       {
         collection: {
@@ -72,6 +75,17 @@ export const OFFICE_WORK_TOOLS = [
         expectedVersion: text,
       },
       ["collection", "id", "data"],
+    ),
+    false,
+  ),
+  tool(
+    "append_finance_receipts",
+    "Add new Finance receipts without resending the saved ones. Send ONLY the new receipts (each needs id and vendor; same fields as the Finance receipts list). They are added to the end of the saved list; saved receipts are never changed, removed or reordered, and an id that is already saved is skipped instead of duplicated. Up to 25 receipts and 12,000 bytes per call; split larger batches. Each receipt is read back before the result says confirmed. Never reconciles or pays anything.",
+    schema(
+      {
+        receipts: { type: "array", minItems: 1, maxItems: 25, items: { type: "object" } },
+      },
+      ["receipts"],
     ),
     false,
   ),
@@ -99,7 +113,7 @@ export const OFFICE_WORK_TOOLS = [
   ),
   tool(
     "relay_to_colleague",
-    "Send one text-only message to an Office API colleague (claude = Anthropic, chatgpt = OpenAI) on one saved green Work Board task, using the Office keys, budget and the shared owner direction note. The reply is saved on that task and read back. This does not message or wake John’s native external Claude/ChatGPT chats. Use one UUID requestId per message; repeating it returns the saved reply and never resends.",
+    'Send one text-only message to an Office API colleague on a saved green task. Ordinary messages save the reply on that task. For an explicitly requested Elsie-coordinated writing task, message may instead be CANX_ELSIE_TEXT_TASK_V1 followed by a newline and a strict JSON object with specNoteId, ruleId and instruction. This uses the same run_elsie_text_task engine, exact outer requestId/taskId/colleague, existing working grant and budget. Each call runs at most one phase, saves/readbacks a separate Brain record and returns recordId/phase/continue. Continue with IDENTICAL arguments only when continue=true; independently read that Brain record. Never replay unknown claims. No native-chat synchronization, builds or general tools. Ordinary relay retries return the saved reply without resending.',
     schema(
       {
         requestId: { type: "string", format: "uuid" },
@@ -158,6 +172,14 @@ export function validWorkArguments(name: string, args: Record<string, unknown>):
     )
       return false;
     if (p["type"] === "object" && (!v || typeof v !== "object" || Array.isArray(v))) return false;
+    if (
+      p["type"] === "array" &&
+      (!Array.isArray(v) ||
+        v.length < ((p["minItems"] as number) ?? 0) ||
+        v.length > ((p["maxItems"] as number) ?? 1000) ||
+        v.some((e) => !e || typeof e !== "object" || Array.isArray(e)))
+    )
+      return false;
     if (p["enum"] && !(p["enum"] as unknown[]).includes(v)) return false;
     if (
       p["format"] === "uuid" &&

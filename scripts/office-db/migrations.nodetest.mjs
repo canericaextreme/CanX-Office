@@ -19,7 +19,21 @@ const LIVE = [
   ["20261019040000", "office_work_event_recorder"], ["20261019050000", "office_work_events_assistant_read"],
 ].map(([version, name]) => ({ version, name }));
 
-const repo = readMigrationFiles("supabase/migrations");
+const currentRepo = readMigrationFiles("supabase/migrations");
+// Freeze this historical fixture at its original date; later migrations have
+// their own acceptance cases and must not change the 19 October assertions.
+const repo = currentRepo.filter(f => f.version <= "20261020020000");
+
+test("Brain capacity migration is planned once after the historical baseline", () => {
+  const capacity = currentRepo.find(f => f.name === "expand_brain_note_capacity");
+  assert.ok(capacity, "capacity migration must exist");
+  assert.ok(!isOnHold(capacity.sql));
+  const afterBaseline = [...LIVE, { version: "20261020020000", name: "lock_down_public_db_functions" }];
+  const pending = plan(currentRepo, afterBaseline);
+  assert.ok(pending.apply.some(f => f.file === capacity.file));
+  const afterCapacity = [...afterBaseline, { version: capacity.version, name: capacity.name }];
+  assert.ok(!plan(currentRepo, afterCapacity).apply.some(f => f.file === capacity.file));
+});
 
 test("against the real repo and live history, only the new function lock-down is applied", () => {
   const p = plan(repo, LIVE);
@@ -73,4 +87,30 @@ test("apply SQL is one transaction with its history record, safely quoted", () =
   assert.match(sql, /insert into supabase_migrations\.schema_migrations/);
   const tag = sql.match(/\$canx_[0-9a-f]+\$/)[0];
   assert.ok(!f.sql.includes(tag));
+});
+
+// Live history read from Supabase on 1 Nov 2026 (read-only), after the 23 Oct capacity changes.
+const LIVE_20261101 = [
+  ...LIVE,
+  { version: "20261020020000", name: "lock_down_public_db_functions" },
+  { version: "20261023180453", name: "expand_brain_note_capacity" },
+  { version: "20261023190635", name: "increase_office_view_hourly_capacity" },
+];
+
+const NEW_20261103 = [
+  "20261103030000_room_reports_visible_to_viewers.sql",
+  "20261103031000_work_board_task_numbers.sql",
+];
+
+test("against the 1 Nov live history, the Finance append-only save and the 3 Nov files are applied, once", () => {
+  const p = plan(currentRepo, LIVE_20261101);
+  assert.deepEqual(p.apply.map((f) => f.file), ["20261101031000_finance_receipts_append_only.sql", ...NEW_20261103]);
+  const after = [...LIVE_20261101, { version: "20261101031000", name: "finance_receipts_append_only" }];
+  assert.deepEqual(plan(currentRepo, after).apply.map((f) => f.file), NEW_20261103);
+  const after3 = [
+    ...after,
+    { version: "20261103030000", name: "room_reports_visible_to_viewers" },
+    { version: "20261103031000", name: "work_board_task_numbers" },
+  ];
+  assert.equal(plan(currentRepo, after3).apply.length, 0);
 });

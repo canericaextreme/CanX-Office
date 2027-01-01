@@ -1,8 +1,15 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { RoomShell } from "@/components/office/RoomShell";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { StatusBadge } from "@/components/office/StatusBadge";
+import { useEffect, useState } from "react";
+import { useServerFn } from "@tanstack/react-start";
 import { useManagerMemory, formatCents } from "@/lib/use-manager-memory";
+import { useOwnerSession } from "@/lib/owner-session";
+import { loadViewerDeskMemory, type ViewerDeskMemory } from "@/lib/owner-desk-viewer.functions";
+import { PreTripCard } from "@/components/office/PreTripCard";
+import { EmailsCard } from "@/components/office/EmailsCard";
+import { RoomBox } from "@/components/office/RoomLayout";
 
 export const Route = createFileRoute("/_office/owner-desk")({
   head: () => ({
@@ -18,16 +25,54 @@ export const Route = createFileRoute("/_office/owner-desk")({
   component: OwnersDesk,
 });
 
+/** An assistant's read-only viewing session reads the desk through its own grant; the owner path is unchanged. */
+function useViewerDesk(): { desk: ViewerDeskMemory | null; error: string | null } {
+  const { viewer, accessToken } = useOwnerSession();
+  const load = useServerFn(loadViewerDeskMemory);
+  const [desk, setDesk] = useState<ViewerDeskMemory | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!viewer || !accessToken) {
+      setDesk(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    load({ data: { accessToken } })
+      .then((result) => {
+        if (cancelled) return;
+        setDesk(result.ok ? result : null);
+        setError(result.ok ? null : result.message);
+      })
+      .catch(() => {
+        if (!cancelled) setError("The shared workbench could not be reached.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewer, accessToken, load]);
+
+  return { desk, error };
+}
+
 function OwnersDesk() {
-  const { memory, error, isOwner, sessionMessage } = useManagerMemory();
+  const { viewer } = useOwnerSession();
+  const owner = useManagerMemory();
+  const viewed = useViewerDesk();
+  const { isOwner, sessionMessage } = owner;
+  const memory = viewer ? viewed.desk : owner.memory;
+  const error = viewer ? viewed.error : owner.error;
 
   const tasks = memory?.tasks.filter((task) => task.status === "open" || task.status === "in_progress" || task.status === "waiting") ?? null;
   const approvals = memory?.approvals ?? null;
-  const budget = memory?.budget ?? null;
+  const budget = owner.memory?.budget ?? null;
   const changes = memory?.changes ?? null;
 
   const statusLine = memory
-    ? "Shared memory — saved in the CanX-owned database."
+    ? viewer
+      ? "Read-only viewer copy — the same saved records, read under John's viewing permission. The AI budget is not shared with viewers."
+      : "Shared memory — saved in the CanX-owned database."
     : isOwner
       ? error ?? "Shared memory is not available yet. No current status can be reported."
       : sessionMessage;
@@ -36,7 +81,9 @@ function OwnersDesk() {
     <RoomShell showSample={false}>
       <p className="mb-4 text-xs text-muted-foreground">{statusLine}</p>
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card className="border-border bg-card">
+        {!viewer && <RoomBox id="owner-desk.pretrip" name="Daily pre-trip"><PreTripCard /></RoomBox>}
+        {!viewer && <RoomBox id="owner-desk.emails" name="Emails"><EmailsCard /></RoomBox>}
+        <RoomBox id="owner-desk.priorities" name="Today's priorities"><Card className="border-border bg-card">
           <CardHeader>
             <CardTitle className="text-base">Today's priorities</CardTitle>
           </CardHeader>
@@ -68,9 +115,9 @@ function OwnersDesk() {
                   ))
               : <p className="text-sm text-muted-foreground">Live priorities are unavailable. Open the account menu to check owner verification, then refresh the Work Board.</p>}
           </CardContent>
-        </Card>
+        </Card></RoomBox>
 
-        <Card className="border-border bg-card">
+        <RoomBox id="owner-desk.approvals" name="Pending approvals"><Card className="border-border bg-card">
           <CardHeader>
             <CardTitle className="text-base">Pending approvals</CardTitle>
           </CardHeader>
@@ -89,14 +136,18 @@ function OwnersDesk() {
                         <p className="mt-1 text-xs text-muted-foreground">
                           Cost: {formatCents(item.cost_cents)} · Risk: {item.risk}
                         </p>
+                        <Link to="/approvals" hash={`approval-${item.id}`}
+                          className="mt-3 inline-flex min-h-11 items-center rounded border border-canx-yellow px-3 text-sm font-semibold text-canx-yellow">
+                          Open details and decide
+                        </Link>
                       </div>
                     ))
               : <p className="text-sm text-muted-foreground">Live approvals are unavailable. This does not mean the approval box is empty.</p>}
           </CardContent>
-        </Card>
+        </Card></RoomBox>
 
         {budget && (
-          <Card className="border-border bg-card">
+          <RoomBox id="owner-desk.budget" name="AI operating budget this month"><Card className="border-border bg-card">
             <CardHeader>
               <CardTitle className="text-base">AI operating budget this month</CardTitle>
             </CardHeader>
@@ -113,11 +164,11 @@ function OwnersDesk() {
                     : "Within budget."}
               </p>
             </CardContent>
-          </Card>
+          </Card></RoomBox>
         )}
 
         {changes && (
-          <Card className="border-border bg-card">
+          <RoomBox id="owner-desk.changes" name="Recent change log"><Card className="border-border bg-card">
             <CardHeader>
               <CardTitle className="text-base">Recent change log</CardTitle>
             </CardHeader>
@@ -132,16 +183,16 @@ function OwnersDesk() {
                 ))
               )}
             </CardContent>
-          </Card>
+          </Card></RoomBox>
         )}
 
-        <div className="lg:col-span-2 rounded-lg border border-border bg-card p-4">
+        <RoomBox id="owner-desk.connection" name="Office connection status" className="lg:col-span-2"><div className="lg:col-span-2 rounded-lg border border-border bg-card p-4">
           <h2 className="text-sm font-semibold">Office connection status</h2>
           <p className="mt-2 text-sm text-muted-foreground">
             Open Systems &amp; Connections for the current session checks. A saved task or a working page does not
             prove an AI worker is running. Background maintenance and restore tests have not been verified here.
           </p>
-        </div>
+        </div></RoomBox>
       </div>
     </RoomShell>
   );
