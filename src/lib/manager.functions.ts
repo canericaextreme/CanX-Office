@@ -78,7 +78,7 @@ import { SYNOPSIS_REQUEST, sanitizeLabelPositions, synopsisForModel } from "./sy
 import { roomGuideForModel, sanitizeScreen, type ScreenSnapshot } from "./room-guide";
 import { routeSkillsForRoom } from "./office-skills";
 import { handoffTextWith } from "./text-colleague-handoff";
-import { saveManagerBrainWith } from "./manager-brain-save";
+import { brainNoteSaveIntent, saveManagerBrainWith } from "./manager-brain-save";
 import { managerConnectionFailure } from "./manager-connection-errors";
 import { archiveManagerTaskWith, findSavedItemsWith, moveSavedItemWith, restoreManagerTaskWith, sweepStaleTasksWith, adviceOnlyWarning, MOVABLE_ROOMS } from "./work-sorting";
 import { STALLED_AFTER_MS } from "./pretrip";
@@ -1462,10 +1462,15 @@ async function executeToolCalls(
     return stepUp.ok;
   };
 
+  const brainSaveOnly = brainNoteSaveIntent(currentRequest) === "save-only";
   for (const call of toolCalls) {
+    if (brainSaveOnly && call.name !== "save_brain_note") {
+      actionResults.push({ name: call.name, risk: "green", status: "stopped", detail: "Only the Brain note save was authorized in this request; this other action was not carried out." });
+      continue;
+    }
     // An action suggested by the provider cannot override John's read-only or
     // hypothetical request, including task writes and status-evidence updates.
-    if (requestIsDiscussionOnly(currentRequest) && ["start_codex_build", "start_claude_build", "execute_task", "create_task", "assign_task", "verify_task", "update_task", "archive_task", "restore_task", "sweep_stale_tasks", "move_saved_item", "file_on_brain_shelf", "request_approval", "log_change", "preview_appearance", "hand_to_claude_worker", "create_drive_file", "update_drive_file", "save_brain_note"].includes(call.name)) {
+    if (!brainSaveOnly && requestIsDiscussionOnly(currentRequest) && ["start_codex_build", "start_claude_build", "execute_task", "create_task", "assign_task", "verify_task", "update_task", "archive_task", "restore_task", "sweep_stale_tasks", "move_saved_item", "file_on_brain_shelf", "request_approval", "log_change", "preview_appearance", "hand_to_claude_worker", "create_drive_file", "update_drive_file", "save_brain_note"].includes(call.name)) {
       actionResults.push({ name: call.name, risk: "green", status: "stopped", detail: "This was discussion or a read-only request. No Office action was carried out." });
       continue;
     }
@@ -2109,10 +2114,11 @@ export async function runManagerChatWith(
   // An explicit "don't send / read-only / just asking" turn never releases work.
   // 21 Oct: John's "stop everything" / "resume work" flips the Office autopilot switch
   // (Brain note office-autopilot); while stopped, queued work is not released.
-  const autopilot = !requestIsDiscussionOnly(turnRequest) && deps.queueAutoAdvance
+  const holdQueue = requestIsDiscussionOnly(turnRequest) || brainNoteSaveIntent(turnRequest) === "save-only";
+  const autopilot = !holdQueue && deps.queueAutoAdvance
     ? await autopilotStepWith(buildWorkbenchDeps(deps), data.accessToken, turnRequest).catch(() => null)
     : null;
-  const queueSteps = requestIsDiscussionOnly(turnRequest) || autopilot?.mode === "stopped" ? [] : await advanceBuilderQueues(deps, data.accessToken);
+  const queueSteps = holdQueue || autopilot?.mode === "stopped" ? [] : await advanceBuilderQueues(deps, data.accessToken);
   diag("queue_checked");
   // Only real changes are announced; a refused release stays in the action log.
   const queueNews = (autopilot?.changed ? [autopilot.detail] : []).concat(queueSteps.flatMap(step => [...step.finished, ...(step.started?.ok ? [`Started the next queued ${BUILDER_LABEL[step.builder]} task "${step.started.title}". ${step.started.detail}`] : [])]));
