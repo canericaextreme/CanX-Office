@@ -60,7 +60,7 @@ import {
   type RiskLevel,
   type WorkbenchDeps,
 } from "@/lib/manager-work.functions";
-import { looksLikeOfficeCodeChange, shouldHandOffToCodex, officeBuildProtectedCategory } from "@/lib/codex-task-handoff";
+import { looksLikeOfficeCodeChange, shouldHandOffToCodex, officeBuildProtectedCategory, officeBuildProtectedMatch } from "@/lib/codex-task-handoff";
 import { isCodexStatusCommand, isClaudeStatusCommand } from "./codex-status-command";
 import { builderChoiceFor, directBuildRefusal, isDirectBuildCommand, taskExecutionRefusal, requestIsDiscussionOnly, requestAsksToQueue, stripBuilderHandoffPrefix, BUILDER_LABEL, type OfficeBuilder } from "./builder-choice";
 import { normalizeWorkerId } from "./manager-workers";
@@ -1660,9 +1660,11 @@ async function executeToolCalls(
           // John named a builder but the saved task cannot go to it: say exactly why, never stay silent.
           if (!wantsBuild && !codexSubmitted && !("conflict" in choice) && choice.named
             && (directBuildRefusal(currentRequest, choice.builder) === null || taskExecutionRefusal(currentRequest) === null)) {
-            const category = officeBuildProtectedCategory(buildText);
+            const held = officeBuildProtectedMatch(buildText);
+            const category = held?.category;
+            const heldWord = held?.word;
             const why = category
-              ? `the saved task text touches a protected area (${category}), and the safety check refuses that wording even when it only says not to change it. Ask again describing just the screen change, without words like payment, spending, send or approve`
+              ? `the saved task text touches a protected area (${category})${heldWord ? `, because of the word "${heldWord}"` : ""}, which needs your own decision first`
               : taskRisk !== "green" || classifyManagerRisk("start_codex_build", buildText) !== "green"
                 ? "the task is not green-light work"
                 : "it was not recorded as an Office screen or code change";

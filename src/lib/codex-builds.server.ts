@@ -1,6 +1,7 @@
 /** Server-only GitHub build bridge. No credentials or owner tokens enter job inputs. */
 import type { OwnerVerification } from './canx-backend.server';
 import { buildChangeStatus } from './build-change-status';
+import { withDiagnosticDeliverable } from './build-request-language';
 import { buildFailureReason } from './build-failure-reason';
 import { newBuildGitHubTrace, traceBuildGitHubRequest, readBuildGitHubJson, buildGitHubFailure, buildGitHubHttpFailure, type BuildGitHubTrace } from './build-github-diagnostic';
 export const CODEX_REPO = 'canericaextreme/CanX-Office';
@@ -90,7 +91,7 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
     if (request === undefined) return { ok: true, detail: 'Live Codex run status. A successful run prepares a draft change; it does not publish it.', runs };
     // Serialize paid jobs. Do not retry a timed-out dispatch: it may have reached GitHub.
     if (runs.some((r: {state: string}) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.state))) return denied('A Codex build is already queued or running. Check its result before starting another.');
-    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: request.trim() } }) });
+    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: withDiagnosticDeliverable(request.trim()) } }) });
     if (!sent.ok) return denied('GitHub did not accept the Codex build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
     // The current GitHub API returns the exact dispatched run. Never attach
     // an unrelated "latest" run to a task, and never redispatch on parse failure.
