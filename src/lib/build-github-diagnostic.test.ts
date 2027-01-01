@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { openLedger } from '../../tests/spend-fixture';
 import { buildGitHubFailure, newBuildGitHubTrace } from './build-github-diagnostic';
 import { claudeBuildsWith } from './claude-builds.server';
 import { codexBuildsWith } from './codex-builds.server';
@@ -8,7 +9,7 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
 const providers = [{ name: 'Claude', run: claudeBuildsWith }, { name: 'Codex', run: codexBuildsWith }];
 describe.each(providers)('$name GitHub diagnostics', ({ run }) => {
   const setup = () => ({ enabled: true, githubToken: secret, maxBudgetUsd: 1,
-    verify: vi.fn().mockResolvedValue({ ok: true, userId: 'owner', aal: 'aal2', email: '' }), fetch: vi.fn<typeof fetch>() });
+    verify: vi.fn().mockResolvedValue({ ok: true, userId: 'owner', aal: 'aal2', email: '' }), fetch: vi.fn<typeof fetch>(), spend: openLedger() });
   it('identifies a network failure in a read-only status request without exposing exception text', async () => {
     const deps = setup();
     deps.fetch.mockRejectedValue(new TypeError(secret, { cause: Object.assign(new Error(secret), { code: 'ENOTFOUND' }) }));

@@ -1,6 +1,8 @@
 /** Server-only GitHub build bridge. No credentials or owner tokens enter job inputs. */
 import type { OwnerVerification } from './canx-backend.server';
 import { buildChangeStatus } from './build-change-status';
+import { withDiagnosticDeliverable } from './build-request-language';
+import { actualCentsFromJobs, type BuildSpend } from './office-spending';
 import { buildFailureReason } from './build-failure-reason';
 import { newBuildGitHubTrace, traceBuildGitHubRequest, readBuildGitHubJson, buildGitHubFailure, buildGitHubHttpFailure, type BuildGitHubTrace } from './build-github-diagnostic';
 export const CODEX_REPO = 'canericaextreme/CanX-Office';
@@ -11,8 +13,10 @@ export interface CodexBuildDeps {
   githubToken: string | undefined;
   enabled: boolean;
   fetch: typeof fetch;
+  /** Office spending ledger. Without it no paid build is sent. */
+  spend?: BuildSpend;
 }
-export interface CodexBuildResult { ok: boolean; detail: string; runs?: { id: number; title: string; state: string; url: string }[]; evidence?: string; }
+export interface CodexBuildResult { ok: boolean; detail: string; runs?: { id: number; title: string; state: string; url: string }[]; evidence?: string; waitingForFunds?: boolean; }
 const missing = 'Codex builds are not connected yet. Configure the private GitHub connection and enable the build workflow after its OpenAI key and spending limit are set.';
 const plain = (x: unknown, max = 1000) => typeof x === 'string' ? x.slice(0, max) : '';
 async function api(deps: CodexBuildDeps, path: string, trace: BuildGitHubTrace, init: RequestInit = {}) {
@@ -57,13 +61,18 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
         }
         detail += buildChangeStatus(pr, CODEX_REPO);
       }
+      const ended = run.status === 'completed';
+      let jobsBody: unknown = null;
       if (state === 'failure') {
         // Best effort: a failed read keeps the plain "failure" status.
         try {
           const jobs = await api(deps, `/actions/runs/${runId}/jobs?per_page=10`, trace);
-          if (jobs.ok) detail += buildFailureReason(await readBuildGitHubJson(jobs, trace));
+          if (jobs.ok) jobsBody = await readBuildGitHubJson(jobs, trace);
         } catch { /* keep the plain status */ }
+        if (state === 'failure') detail += buildFailureReason(jobsBody);
       }
+      // The real cost replaces the amount held; an unknown cost keeps the full amount.
+      if (ended && deps.spend) await deps.spend.settle(token, runId, state, actualCentsFromJobs(jobsBody));
       return { ok: true, detail, runs: [{ id: runId, title: plain(run.display_title), state, url }] };
     }
     if (prNumber !== undefined) {
@@ -90,8 +99,17 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
     if (request === undefined) return { ok: true, detail: 'Live Codex run status. A successful run prepares a draft change; it does not publish it.', runs };
     // Serialize paid jobs. Do not retry a timed-out dispatch: it may have reached GitHub.
     if (runs.some((r: {state: string}) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.state))) return denied('A Codex build is already queued or running. Check its result before starting another.');
-    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: request.trim() } }) });
-    if (!sent.ok) return denied('GitHub did not accept the Codex build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
+    // The one money check: inside the saved allowance it goes, otherwise it waits for money (never for a new approval).
+    if (!deps.spend) return denied('The Office spending record is not connected, so no build was sent.');
+    const spendRef = `build-${crypto.randomUUID()}`;
+    const money = await deps.spend.reserve(token, 'codex', spendRef);
+    if (!money.allowed) return { ok: false, detail: money.detail, ...(money.waiting ? { waitingForFunds: true } : {}) };
+    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: withDiagnosticDeliverable(request.trim()) } }) });
+    if (!sent.ok) {
+      // A 4xx means GitHub refused it, so nothing was spent. Anything else may have started: keep the money held.
+      if (sent.status >= 400 && sent.status < 500) await deps.spend.release(token, spendRef);
+      return denied('GitHub did not accept the Codex build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
+    }
     // The current GitHub API returns the exact dispatched run. Never attach
     // an unrelated "latest" run to a task, and never redispatch on parse failure.
     const accepted = 'GitHub accepted the Codex build request. Nothing has been published.';
@@ -99,6 +117,7 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
       const body = await readBuildGitHubJson(sent, trace);
       if (Number.isSafeInteger(body.workflow_run_id) && body.workflow_run_id > 0) {
         const id = body.workflow_run_id;
+        await deps.spend.attach(token, spendRef, id);
         return { ok: true, detail: accepted, runs: [{ id, title: 'Task build', state: 'queued', url: `https://github.com/${CODEX_REPO}/actions/runs/${id}` }] };
       }
     } catch { /* Older API responses may be empty. Submission still accepted. */ }

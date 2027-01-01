@@ -100,6 +100,7 @@ const LIVE_20261101 = [
 const NEW_20261103 = [
   "20261103030000_room_reports_visible_to_viewers.sql",
   "20261103031000_work_board_task_numbers.sql",
+  "20270101230000_office_spending_authority.sql",
 ];
 
 test("against the 1 Nov live history, the Finance append-only save and the 3 Nov files are applied, once", () => {
@@ -111,6 +112,7 @@ test("against the 1 Nov live history, the Finance append-only save and the 3 Nov
     ...after,
     { version: "20261103030000", name: "room_reports_visible_to_viewers" },
     { version: "20261103031000", name: "work_board_task_numbers" },
+    { version: "20270101230000", name: "office_spending_authority" },
   ];
   assert.equal(plan(currentRepo, after3).apply.length, 0);
 });

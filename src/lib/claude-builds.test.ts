@@ -1,7 +1,8 @@
 import {describe,it,expect,vi} from 'vitest';
+import { openLedger } from '../../tests/spend-fixture';
 import {claudeBuildsWith,CLAUDE_BUILD_MAX_USD,type ClaudeBuildDeps} from './claude-builds.server';
 const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status});
-const setup=():ClaudeBuildDeps=>({enabled:true,githubToken:'private-key',maxBudgetUsd:1,verify:vi.fn().mockResolvedValue({ok:true,userId:'owner',aal:'aal2',email:''}),fetch:vi.fn()});
+const setup=():ClaudeBuildDeps=>({enabled:true,githubToken:'private-key',maxBudgetUsd:1,verify:vi.fn().mockResolvedValue({ok:true,userId:'owner',aal:'aal2',email:''}),fetch:vi.fn(),spend:openLedger()});
 describe('Claude office build bridge',()=>{
  it('reports the server budget in a read-only status check',async()=>{const d={...setup(),maxBudgetUsd:CLAUDE_BUILD_MAX_USD};vi.mocked(d.fetch).mockResolvedValue(json({workflow_runs:[]}));const r=await claudeBuildsWith(d,'owner');expect(r.detail).toContain('Claude API budget limit: US$2.00 per build.');expect(d.fetch).toHaveBeenCalledOnce();expect(vi.mocked(d.fetch).mock.calls[0]![1]?.body).toBeUndefined();});
  it('requires owner verification before any GitHub access',async()=>{const d=setup();vi.mocked(d.verify).mockResolvedValue({ok:false,reason:'mfa_required',message:'Verify owner'});expect((await claudeBuildsWith(d,'bad','Build a better room')).ok).toBe(false);expect(d.fetch).not.toHaveBeenCalled();});
