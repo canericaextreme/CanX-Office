@@ -780,3 +780,53 @@ describe("Work Board sorting tools (31 Oct)", () => {
     expect(sanitizeToolArgs("move_saved_item", '{"kind":"link","item_id":"l1","room":"finance"}')).toEqual({ kind: "link", item_id: "l1" });
   });
 });
+
+
+describe("Elsie restricted Brain save dispatch", () => {
+  it.each([
+  "Elsie, create a new record in the CanX Brain titled Communication Test, containing the words \"Elsie memory test successful.\" Then retrieve that record and show me its unique record ID. Do not start a build.",
+  "Elsie, execute the save_brain_note action now. Title: Communication Test. Content: Elsie memory test successful. Retrieve the saved record and return its unique record ID. No build or additional paid API request is authorized."
+])("saves and rereads only the requested Brain note: %s", async (content) => {
+    vi.stubEnv("CANX_SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("CANX_SUPABASE_PUBLISHABLE_KEY", "test-key");
+    const records: Record<string, unknown>[] = [];
+    const writes: string[] = [];
+    const runBuild = vi.fn();
+    const advanceBuilderQueue = vi.fn();
+    const provider = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/v1/models/")) return Response.json({});
+      if (url.includes("/v1/responses")) return Response.json({ output: [
+        { type: "function_call", name: "save_brain_note", arguments: JSON.stringify({ title: "Communication Test", content: "Elsie memory test successful." }) },
+        { type: "function_call", name: "start_codex_build", arguments: "{}" },
+        { type: "function_call", name: "second_eyes_review", arguments: JSON.stringify({ subject: "Unrequested review", primary_recommendation: "test", question: "test" }) },
+        { type: "function_call", name: "create_task", arguments: JSON.stringify({ title: "Unrequested task" }) },
+      ] });
+      const method = init?.method ?? "GET";
+      if (method !== "GET") writes.push(url);
+      if (url.includes("/rest/v1/office_notes")) {
+        if (method === "POST") records.push(JSON.parse(String(init?.body)));
+        return Response.json(records);
+      }
+      return Response.json([]);
+    });
+    try {
+      const reply = await runManagerChatWith(deps({
+        verifyOwner: async () => OWNER, fetchImpl: provider as unknown as typeof fetch,
+        runBuild, advanceBuilderQueue,
+      }), { accessToken: "t", messages: [{ role: "user", content }] });
+      expect(reply.actionResults).toEqual([
+        expect.objectContaining({ name: "save_brain_note", status: "done", detail: expect.stringContaining("saved and read back") }),
+        expect.objectContaining({ name: "start_codex_build", status: "stopped" }),
+        expect.objectContaining({ name: "second_eyes_review", status: "stopped" }),
+        expect.objectContaining({ name: "create_task", status: "stopped" }),
+      ]);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ owner_id: "u1", title: "Communication Test", detail: "Elsie memory test successful." });
+      expect(writes).toEqual([expect.stringContaining("/rest/v1/office_notes")]);
+      expect(runBuild).not.toHaveBeenCalled();
+      expect(advanceBuilderQueue).not.toHaveBeenCalled();
+      expect(provider.mock.calls.filter(([url]) => String(url).includes("/v1/responses"))).toHaveLength(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+});

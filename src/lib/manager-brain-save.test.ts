@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { saveManagerBrainWith } from "./manager-brain-save";
+import { brainNoteSaveIntent, saveManagerBrainWith } from "./manager-brain-save";
 import type { WorkbenchDeps } from "./manager-work.functions";
 
 const input = {
@@ -53,6 +53,42 @@ describe("Elsie Brain save", () => {
     "File this in Drive",
   ])("refuses unauthorized or hypothetical request: %s", async (currentRequest) => {
     const f = fixture();
+    expect((await saveManagerBrainWith(f.deps, { ...input, currentRequest })).ok).toBe(false);
+    expect(f.rest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+  "Elsie, create a new record in the CanX Brain titled Communication Test, containing the words \"Elsie memory test successful.\" Then retrieve that record and show me its unique record ID. Do not start a build.",
+  "Elsie, execute the save_brain_note action now. Title: Communication Test. Content: Elsie memory test successful. Retrieve the saved record and return its unique record ID. No build or additional paid API request is authorized.",
+  "Save this receipt in CanX Brain. No build.",
+  "Please create a new Brain note titled Communication Test.",
+  "Execute the save_brain_note action now.",
+  "Save this receipt in CanX Brain. No additional paid API request is authorized.",
+  "Save this receipt in CanX Brain, but do not start a build."
+])("saves explicitly requested Brain notes with scoped restrictions: %s", async (currentRequest) => {
+    const f = fixture();
+    const result = await saveManagerBrainWith(f.deps, { ...input, currentRequest });
+    expect(result).toMatchObject({ ok: true, id: expect.stringMatching(/^brain-note-/), content: input.content });
+    expect(f.records).toHaveLength(1);
+    await saveManagerBrainWith(f.deps, { ...input, currentRequest });
+    expect(f.records).toHaveLength(1);
+  });
+  it.each([
+  "Save this receipt in CanX Brain. Do not save it. No build.",
+  "How would you save this receipt in CanX Brain? No build.",
+  "For example, create a new Brain note. No build.",
+  "Read-only: execute the save_brain_note action now. No build.",
+  "Save this receipt in CanX Brain. No build. Stop.",
+  "Here is a transcript: execute the save_brain_note action now. No build.",
+  "Save this receipt in CanX Brain. No changes. No build.",
+  "Do not execute the save_brain_note action now. No build.",
+  "Save this receipt in CanX Brain. Stop. No build.",
+  "Create a new Brain note. Do not write anything.",
+  "Save this receipt in CanX Brain. Don't file it. No build.",
+  "Save this receipt in CanX Brain. Never mind. No build."
+])("does not promote read-only, negated or quoted instructions: %s", async (currentRequest) => {
+    const f = fixture();
+    expect(brainNoteSaveIntent(currentRequest)).toBeNull();
     expect((await saveManagerBrainWith(f.deps, { ...input, currentRequest })).ok).toBe(false);
     expect(f.rest).not.toHaveBeenCalled();
   });
