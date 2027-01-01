@@ -280,7 +280,9 @@ describe('Elsie Finance handoff to Claude', () => {
     const advanceBuilderQueue = vi.fn(async (builder: 'claude' | 'codex') => builder === 'claude'
       ? { builder, checked: true, finished: ['"Organize the Finance room cards" finished: success.'], started: { taskId: 'x', title: 'Tidy Finance headings', ok: true, detail: 'GitHub accepted the Claude build request. Run 8: u' }, detail: 'Started queued Claude task "Tidy Finance headings".' }
       : { builder, checked: false, finished: [], detail: 'No Codex queue work.' });
-    const h = chatDeps(null, { advanceBuilderQueue });
+    // Queue advancement is allowed only when the owner-scoped switch is confirmed on.
+    const workbenchRest = (async () => ({ ok: true, data: [{ detail: "AUTOPILOT: on", updated_at: "2026-10-21T15:00:00Z" }] })) as unknown as NonNullable<ManagerDeps["workbenchRest"]>;
+    const h = chatDeps(null, { advanceBuilderQueue, workbenchRest });
     const original = vi.mocked(h.fetchImpl).getMockImplementation()!;
     vi.mocked(h.fetchImpl).mockImplementation(async (input, init) => String(input).includes('/v1/responses') ? Response.json({ output_text: 'Good morning John.' }) : original(input, init));
     const r = await runManagerChatWith(h.deps, say('Check the queued work'));
@@ -291,7 +293,7 @@ describe('Elsie Finance handoff to Claude', () => {
     // Live 16 Oct: the Work Board was read before the queue step, so Elsie saw the
     // finished task as still in progress. The queue step must run first.
     const order: string[] = [];
-    const ordered = chatDeps(null, { advanceBuilderQueue: async (builder: 'claude' | 'codex') => { order.push('queue'); return { builder, checked: false, finished: [] as string[], detail: '' }; } });
+    const ordered = chatDeps(null, { workbenchRest, advanceBuilderQueue: async (builder: 'claude' | 'codex') => { order.push('queue'); return { builder, checked: false, finished: [] as string[], detail: '' }; } });
     const readBoard = ordered.deps.buildContext;
     ordered.deps.buildContext = async (...a: Parameters<typeof readBoard>) => { order.push('board'); return readBoard(...a); };
     await runManagerChatWith(ordered.deps, say('Check the queued work'));
