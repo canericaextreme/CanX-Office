@@ -17,8 +17,8 @@ const STEP_REASONS: Record<string, string> = {
 
 interface Step { name?: unknown; conclusion?: unknown; started_at?: unknown; completed_at?: unknown }
 
-/** Real work takes minutes. A builder that stops this fast never started on the request. */
-const NEVER_STARTED_SECONDS = 30;
+/** Real work takes minutes. Stopping this fast points to set-up, not to the size of the request. */
+const EARLY_STOP_SECONDS = 30;
 const secondsOf = (step: Step): number | null => {
   const ms = Date.parse(String(step.completed_at ?? '')) - Date.parse(String(step.started_at ?? ''));
   return Number.isFinite(ms) && ms >= 0 ? Math.round(ms / 1000) : null;
@@ -37,8 +37,8 @@ export function buildFailureReason(jobsBody: unknown): string {
     // 1 Jan 2027: a refused Claude key (build 26) and a broken Codex runner (builds 50-53) were both
     // reported as "ran out of steps or spending limit", so the request was split for nothing.
     const seconds = secondsOf(step);
-    if (name === 'Implement requested change' && seconds !== null && seconds < NEVER_STARTED_SECONDS)
-      return ` Stopped at "${name}" after ${seconds} seconds: the builder never started on the request. The request size is not the cause, and sending it again will fail the same way. Check the builder's own key and runner set-up in GitHub first.`;
+    if (name === 'Implement requested change' && seconds !== null && seconds < EARLY_STOP_SECONDS)
+      return ` Stopped at "${name}" after ${seconds} seconds: it stopped at set-up or before useful work, so splitting the request is unlikely to help. The exact cause is not proven here; check the builder's key and runner set-up in GitHub before sending it again.`;
     const reason = STEP_REASONS[name];
     return reason ? ` Stopped at "${name}": ${reason}` : ` Stopped at "${name}".`;
   }

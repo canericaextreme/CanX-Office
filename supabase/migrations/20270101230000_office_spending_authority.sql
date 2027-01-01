@@ -24,8 +24,18 @@ alter table public.ai_usage
   add column if not exists worker text not null default '',
   add column if not exists ref text,
   add column if not exists run_id bigint,
-  add column if not exists actual_cents integer check (actual_cents between 0 and 1000000);
+  add column if not exists actual_cents integer check (actual_cents between 0 and 1000000),
+  -- not_sent: nothing left the Office. attempted: a send began, so it may have been accepted even if the
+  -- answer was lost. linked: GitHub's run is known. proven_unsent: the server searched GitHub and no run exists.
+  add column if not exists dispatch text check (dispatch in ('not_sent','attempted','linked','proven_unsent')),
+  add column if not exists attempted_at timestamptz;
 create unique index if not exists ai_usage_owner_ref_key on public.ai_usage(owner_id, ref) where ref is not null;
+-- One cost record per run, written once by the server after it has checked the run with GitHub.
+create table if not exists canx_private.build_cost_receipts(
+ run_id bigint primary key check(run_id>0), usage_id uuid not null unique references public.ai_usage(id), usd numeric not null check(usd between 0 and 1000),
+ source text not null, recorded_at timestamptz not null default now());
+alter table canx_private.build_cost_receipts enable row level security;
+revoke all on canx_private.build_cost_receipts from public,anon,authenticated;
 create index if not exists ai_usage_run_idx on public.ai_usage(run_id) where run_id is not null;
 
 -- John signed in with his authenticator, or an assistant holding his working grant.
@@ -81,7 +91,7 @@ begin
    'resumes_at',case when reason in ('daily_allowance','daily_calls') then date_trunc('day',t)+interval '1 day'
     when reason in ('monthly_total','monthly_ai') then date_trunc('month',t)+interval '1 month' end);
  end if;
- insert into public.ai_usage(owner_id,estimated_cents,kind,worker,ref,at) values(_owner,_cents,_kind,left(coalesce(_worker,''),60),_ref,t) returning id into rid;
+ insert into public.ai_usage(owner_id,estimated_cents,kind,worker,ref,at,dispatch) values(_owner,_cents,_kind,left(coalesce(_worker,''),60),_ref,t,case when _kind='build' then 'not_sent' end) returning id into rid;
  return jsonb_build_object('allowed',true,'reason','ok','reservation',rid,
   'remaining',case when _kind='ai_call' then greatest(remaining-1,0) else remaining end);
 end $$;
@@ -131,39 +141,79 @@ $$;
 create or replace function canx_private.reserve_build(_cents integer,_worker text,_ref text) returns jsonb
 language sql security definer set search_path='' as $$ select canx_private.spend_reserve(canx_private.spend_owner(),_cents,'build',_worker,_ref) $$;
 
--- After GitHub accepts a build, its run number is tied to the reservation.
+-- Recorded BEFORE the send. From here on the money stays held until the run, or its absence, is proven.
+create or replace function canx_private.begin_build(_ref text) returns boolean
+language plpgsql security definer set search_path='' as $$
+begin
+ update public.ai_usage set dispatch='attempted',attempted_at=clock_timestamp()
+ where owner_id=canx_private.spend_owner() and ref=_ref and kind='build' and outcome='reserved' and dispatch='not_sent';
+ return found;
+end $$;
 create or replace function canx_private.attach_build(_ref text,_run bigint) returns boolean
 language plpgsql security definer set search_path='' as $$
 begin
- update public.ai_usage set run_id=_run where owner_id=canx_private.spend_owner() and ref=_ref and kind='build' and outcome='reserved' and run_id is null and _run>0;
+ if _run is null or _run<=0 or exists(select 1 from public.ai_usage where run_id=_run) then return false; end if;
+ update public.ai_usage set run_id=_run,dispatch='linked' where owner_id=canx_private.spend_owner() and ref=_ref and kind='build' and dispatch='attempted' and run_id is null;
  return found;
 end $$;
--- Money comes back only when it is certain nothing was sent.
+-- Money comes back here only if no send ever began.
 create or replace function canx_private.release_build(_ref text) returns boolean
 language plpgsql security definer set search_path='' as $$
 begin
  update public.ai_usage set outcome='failed',actual_cents=0,settled_at=clock_timestamp()
- where owner_id=canx_private.spend_owner() and ref=_ref and kind='build' and outcome='reserved' and run_id is null;
+ where owner_id=canx_private.spend_owner() and ref=_ref and kind='build' and outcome='reserved' and dispatch='not_sent';
  return found;
 end $$;
--- A finished run keeps its full reservation unless its real cost is known.
-create or replace function canx_private.settle_build(_run bigint,_outcome text,_actual integer) returns boolean
+-- A caller may say a run ended. A caller may never say what it cost: the full amount stays held.
+create or replace function canx_private.settle_build(_run bigint,_outcome text) returns boolean
 language plpgsql security definer set search_path='' as $$
 begin
- if _actual is not null and _actual not between 0 and 1000000 then raise exception 'Invalid cost'; end if;
- update public.ai_usage set outcome=case when _outcome='success' then 'ok' else 'failed' end,
-  actual_cents=coalesce(_actual,actual_cents),settled_at=coalesce(settled_at,clock_timestamp())
- where owner_id=canx_private.spend_owner() and run_id=_run and kind='build' and (outcome='reserved' or (actual_cents is null and _actual is not null));
+ update public.ai_usage set outcome=case when _outcome='success' then 'ok' else 'failed' end,settled_at=clock_timestamp()
+ where owner_id=canx_private.spend_owner() and run_id=_run and kind='build' and outcome='reserved';
  return found;
 end $$;
--- A build refused only for lack of money was never sent: free its request id.
+-- A claim is freed only when the ledger proves that request never began to send.
 create or replace function canx_private.unclaim_build(_request_id uuid) returns boolean
 language plpgsql security definer set search_path='' as $$
+declare uid uuid:=canx_private.mcp_owner();
 begin
  if not canx_private.mcp_work_active() then raise exception 'Office working grant required' using errcode='42501'; end if;
- delete from canx_private.office_mcp_build_requests where owner_id=canx_private.mcp_owner() and request_id=_request_id and result is null;
+ if exists(select 1 from public.ai_usage where owner_id=uid and ref='mcp-'||_request_id::text and dispatch is distinct from 'not_sent' and dispatch is distinct from 'proven_unsent') then return false; end if;
+ delete from canx_private.office_mcp_build_requests where owner_id=uid and request_id=_request_id and result is null;
  return found;
 end $$;
+
+-- Server-only (service role, after its own check with GitHub). One receipt per run; a second, different one is refused.
+create or replace function public.canx_service_build_receipt(_ref text,_run bigint,_outcome text,_usd numeric) returns text
+language plpgsql security definer set search_path='' as $$
+declare u public.ai_usage%rowtype; old canx_private.build_cost_receipts%rowtype;
+begin
+ if _run is null or _run<=0 or _outcome is null then raise exception 'Invalid receipt'; end if;
+ select * into u from public.ai_usage where ref=_ref and kind='build' for update;
+ if not found or u.dispatch is null or u.dispatch in ('not_sent','proven_unsent') then return 'unknown_build'; end if;
+ if u.run_id is distinct from _run and (u.run_id is not null or exists(select 1 from public.ai_usage where run_id=_run)) then return 'run_mismatch'; end if;
+ select * into old from canx_private.build_cost_receipts where run_id=_run or usage_id=u.id;
+ if found then return case when old.run_id=_run and old.usd is not distinct from _usd then 'already_recorded' else 'conflict' end; end if;
+ update public.ai_usage set run_id=_run,dispatch='linked',outcome=case when _outcome='success' then 'ok' else 'failed' end,settled_at=coalesce(settled_at,clock_timestamp()) where id=u.id;
+ if _usd is null then return 'outcome_only'; end if;
+ insert into canx_private.build_cost_receipts(run_id,usage_id,usd,source) values(_run,u.id,_usd,'fixed builder workflow on main');
+ update public.ai_usage set actual_cents=ceil(_usd*150) where id=u.id; -- 1.5 planning rate, above the real exchange rate
+ return 'recorded';
+end $$;
+-- The server looked for the run by its unique reference and GitHub has none, well after the attempt.
+create or replace function public.canx_service_build_unsent(_ref text) returns boolean
+language plpgsql security definer set search_path='' as $$
+begin
+ update public.ai_usage set dispatch='proven_unsent',outcome='failed',actual_cents=0,settled_at=clock_timestamp()
+ where ref=_ref and kind='build' and dispatch='attempted' and run_id is null and attempted_at<clock_timestamp()-interval '15 minutes';
+ return found;
+end $$;
+create or replace function public.canx_service_open_builds() returns jsonb
+language sql stable security definer set search_path='' as $$
+ select coalesce(jsonb_agg(jsonb_build_object('ref',ref,'run',run_id,'worker',worker,'dispatch',dispatch,'attemptedAt',attempted_at) order by at),'[]'::jsonb)
+ from (select * from public.ai_usage u where kind='build' and dispatch in ('attempted','linked') and at>now()-interval '40 days'
+  and not exists(select 1 from canx_private.build_cost_receipts r where r.usage_id=u.id) and (outcome='reserved' or (worker='Claude' or worker='Codex')) order by at desc limit 20) x
+$$;
 
 -- Spent, committed, waiting and projected, from one read.
 create or replace function canx_private.spend_status() returns jsonb
@@ -194,15 +244,18 @@ end $$;
 do $$ declare f text; begin
  foreach f in array array['spend_owner()','spend_reserve(uuid,integer,text,text,text)'] loop
   execute 'revoke all on function canx_private.'||f||' from public,anon,authenticated'; end loop;
- foreach f in array array['reserve_build(integer,text,text)','attach_build(text,bigint)','release_build(text)','settle_build(bigint,text,integer)','unclaim_build(uuid)','spend_status()'] loop
+ foreach f in array array['reserve_build(integer,text,text)','attach_build(text,bigint)','begin_build(text)','release_build(text)','settle_build(bigint,text)','unclaim_build(uuid)','spend_status()'] loop
   execute 'revoke all on function canx_private.'||f||' from public,anon';
   execute 'grant execute on function canx_private.'||f||' to authenticated'; end loop;
 end $$;
 create or replace function public.canx_reserve_build(_cents integer,_worker text,_ref text) returns jsonb language sql security invoker set search_path='' as $$ select canx_private.reserve_build(_cents,_worker,_ref) $$;
 create or replace function public.canx_attach_build(_ref text,_run bigint) returns boolean language sql security invoker set search_path='' as $$ select canx_private.attach_build(_ref,_run) $$;
 create or replace function public.canx_release_build(_ref text) returns boolean language sql security invoker set search_path='' as $$ select canx_private.release_build(_ref) $$;
-create or replace function public.canx_settle_build(_run bigint,_outcome text,_actual integer default null) returns boolean language sql security invoker set search_path='' as $$ select canx_private.settle_build(_run,_outcome,_actual) $$;
+create or replace function public.canx_settle_build(_run bigint,_outcome text) returns boolean language sql security invoker set search_path='' as $$ select canx_private.settle_build(_run,_outcome) $$;
+create or replace function public.canx_begin_build(_ref text) returns boolean language sql security invoker set search_path='' as $$ select canx_private.begin_build(_ref) $$;
 create or replace function public.canx_mcp_unclaim_build(_request_id uuid) returns boolean language sql security invoker set search_path='' as $$ select canx_private.unclaim_build(_request_id) $$;
 create or replace function public.canx_spend_status() returns jsonb language sql stable security invoker set search_path='' as $$ select canx_private.spend_status() $$;
-revoke all on function public.canx_reserve_build(integer,text,text),public.canx_attach_build(text,bigint),public.canx_release_build(text),public.canx_settle_build(bigint,text,integer),public.canx_mcp_unclaim_build(uuid),public.canx_spend_status() from public,anon;
-grant execute on function public.canx_reserve_build(integer,text,text),public.canx_attach_build(text,bigint),public.canx_release_build(text),public.canx_settle_build(bigint,text,integer),public.canx_mcp_unclaim_build(uuid),public.canx_spend_status() to authenticated;
+revoke all on function public.canx_reserve_build(integer,text,text),public.canx_attach_build(text,bigint),public.canx_release_build(text),public.canx_settle_build(bigint,text),public.canx_begin_build(text),public.canx_mcp_unclaim_build(uuid),public.canx_spend_status() from public,anon;
+grant execute on function public.canx_reserve_build(integer,text,text),public.canx_attach_build(text,bigint),public.canx_release_build(text),public.canx_settle_build(bigint,text),public.canx_begin_build(text),public.canx_mcp_unclaim_build(uuid),public.canx_spend_status() to authenticated;
+revoke all on function public.canx_service_build_receipt(text,bigint,text,numeric),public.canx_service_build_unsent(text),public.canx_service_open_builds() from public,anon,authenticated;
+grant execute on function public.canx_service_build_receipt(text,bigint,text,numeric),public.canx_service_build_unsent(text),public.canx_service_open_builds() to service_role;

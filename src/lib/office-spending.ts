@@ -17,10 +17,13 @@ export const BUILD_RESERVE_CENTS = { claude: 300, codex: 300 } as const;
 export interface SpendDecision { allowed: boolean; waiting: boolean; detail: string; resumesAt?: string }
 export interface BuildSpend {
   reserve(token: string, builder: 'claude' | 'codex', ref: string): Promise<SpendDecision>;
+  /** Recorded before the send. False means: do not send. */
+  begin(token: string, ref: string): Promise<boolean>;
   attach(token: string, ref: string, runId: number): Promise<void>;
-  /** Only when it is certain that nothing was sent. */
+  /** Works only while no send has begun; the database refuses anything else. */
   release(token: string, ref: string): Promise<void>;
-  settle(token: string, runId: number, outcome: string, actualCents: number | null): Promise<void>;
+  /** The outcome only. What it cost is recorded by the server, never by a caller. */
+  settle(token: string, runId: number, outcome: string): Promise<void>;
 }
 
 const obj = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
@@ -49,19 +52,20 @@ export function buildSpendWith(rpc: Rpc): BuildSpend {
       const r = await rpc(token, 'canx_reserve_build', { _cents: BUILD_RESERVE_CENTS[builder], _worker: builder === 'claude' ? 'Claude' : 'Codex', _ref: ref }).catch(() => null);
       return r?.ok ? readSpendDecision(r.body) : { allowed: false, waiting: false, detail: 'The Office spending record could not be reached, so nothing was sent.' };
     },
+    begin: async (token, ref) => { const r = await rpc(token, 'canx_begin_build', { _ref: ref }).catch(() => null); return r?.ok === true && r.body === true; },
     attach: (token, ref, runId) => note(token, 'canx_attach_build', { _ref: ref, _run: runId }),
     release: (token, ref) => note(token, 'canx_release_build', { _ref: ref }),
-    settle: (token, runId, outcome, actualCents) => note(token, 'canx_settle_build', { _run: runId, _outcome: outcome, _actual: actualCents }),
+    settle: (token, runId, outcome) => note(token, 'canx_settle_build', { _run: runId, _outcome: outcome }),
   };
 }
 
-/** The builder workflow names one small job "Spend record: US$1.15"; read the real cost from it. */
-export function actualCentsFromJobs(body: unknown): number | null {
+/** The fixed builder workflow names one small job "Spend record: US$1.15". Read only by the server worker, after it has checked the run. */
+export function usdFromJobs(body: unknown): number | null {
   const jobs = obj(body)['jobs'];
   if (!Array.isArray(jobs)) return null;
   for (const job of jobs) {
     const usd = /^Spend record: US\$(\d{1,4}\.\d{2,4})$/.exec(String(obj(job)['name'] ?? ''))?.[1];
-    if (usd) return Math.ceil(Number(usd) * USD_TO_CAD_PLANNING * 100 - 1e-9);
+    if (usd) return Number(usd);
   }
   return null;
 }

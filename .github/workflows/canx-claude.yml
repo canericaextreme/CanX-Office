@@ -1,11 +1,17 @@
 name: CanX Claude build
-run-name: CanX Claude build ${{ github.run_number }}
+# The reference lets the Office find this exact run even if GitHub's answer was lost.
+run-name: CanX Claude build ${{ github.run_number }}${{ inputs.spend_ref && format(' [{0}]', inputs.spend_ref) || '' }}
 on:
   workflow_dispatch:
     inputs:
       request:
         description: Owner's office build request
         required: true
+        type: string
+      spend_ref:
+        description: Office spending reference
+        required: false
+        default: ''
         type: string
       max_budget_usd:
         description: Owner-approved maximum Claude API spend for this build (USD)
@@ -68,23 +74,31 @@ jobs:
           const budget = Number(process.env.BUILD_BUDGET);
           if (!Number.isFinite(budget) || budget < 0.1 || budget > 10) throw Error('Missing owner-approved build budget');
           if (!process.env.ANTHROPIC_API_KEY?.trim()) throw Error('Claude API credential not configured');
-          // Free check (lists models, no AI tokens). Build 26 and the merge robot were both stopped by a refused
-          // key that was reported as "finished without a report". Never print the key or the provider's reply.
-          (async () => {
-            let status = 0;
-            try {
-              const res = await fetch('https://api.anthropic.com/v1/models?limit=1', { redirect: 'error', signal: AbortSignal.timeout(15000),
-                headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY.trim(), 'anthropic-version': '2023-06-01' } });
-              status = res.status;
-            } catch { /* a network problem is not proof of a bad key; let the build try */ }
-            if (status === 401 || status === 403) {
-              const line = `Anthropic refused the Claude key saved in GitHub (HTTP ${status}). Nothing was built and nothing was spent. John: replace the ANTHROPIC_API_KEY secret in GitHub Actions; the Office's own key is separate.`;
-              if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Claude builder\n\n${line}\n`);
-              console.log(`::error title=Claude key refused::${line}`);
-              if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'spend=0.00\n');
-              process.exitCode = 1;
+          // Free check (lists models, no AI tokens). Only a clear yes lets the paid step run: a refused key, an outage or
+          // an unreadable answer all stop here, before anything is spent. Never print the key or the provider's reply.
+          async function main() {
+            let status = 0, good = false;
+            for (let attempt = 0; attempt < 3 && !good && status !== 401 && status !== 403; attempt++) {
+              if (attempt) await new Promise(r => setTimeout(r, Number(process.env.KEY_CHECK_WAIT_MS || 5000)));
+              try {
+                const res = await fetch('https://api.anthropic.com/v1/models?limit=1', { redirect: 'error', signal: AbortSignal.timeout(15000),
+                  headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY.trim(), 'anthropic-version': '2023-06-01' } });
+                status = res.status;
+                good = res.ok && Array.isArray((await res.json()).data);
+              } catch { status = 0; }
             }
-          })();
+            if (good) return 0;
+            const refused = status === 401 || status === 403;
+            const title = refused ? 'Claude key refused' : 'Claude not confirmed';
+            const line = refused
+              ? `Anthropic refused the Claude key saved in GitHub (HTTP ${status}). Nothing was built and nothing was spent. John: replace the ANTHROPIC_API_KEY secret in GitHub Actions; the Office's own key is separate.`
+              : `Anthropic did not confirm the Claude key (HTTP ${status || 'no answer'}), so nothing was built and nothing was spent. It is safe to try again later.`;
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Claude builder\n\n${line}\n`);
+            if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'spend=0.0000\n');
+            console.log(`::error title=${title}::${line}`);
+            return 1;
+          }
+          main().then(code => process.exit(code), () => { console.log('::error title=Claude not confirmed::The key check failed, so nothing was built and nothing was spent.'); process.exit(1); });
           JS
           # Claude Code 2.1.289 no longer has Glob, Grep or Write tools: asking for them silently gave the
           # builder only Read and Edit, so it could not search (most failed builds ran out of steps).

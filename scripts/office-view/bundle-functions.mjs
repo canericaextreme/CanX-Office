@@ -30,6 +30,10 @@ for (const name of functions) {
     assert.equal(noToken.status, 401, "no token is refused");
     const get = await handler(new Request(`${base}/office-view/request`));
     assert.equal(get.status, 405, "GET is refused");
+    const worker = await handler(new Request(`${base}/office-view/worker`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "claim", args: {} }) }));
+    assert.ok([401, 403].includes(worker.status), `the background worker entrance refuses a caller without GitHub's signed identity (got ${worker.status})`);
+    const forged = await handler(new Request(`${base}/office-view/worker`, { method: "POST", headers: { Authorization: `Bearer ${btoa('{"alg":"none"}')}.${btoa('{"repository":"canericaextreme/CanX-Office"}')}.AAAA`, "Content-Type": "application/json" }, body: JSON.stringify({ op: "claim", args: {} }) }));
+    assert.ok([401, 403].includes(forged.status), `the background worker entrance refuses a forged identity (got ${forged.status})`);
   } else if (name === "office-consent") {
     const noToken = await handler(new Request(`${base}/office-consent`, { method: "POST", body: "{}" }));
     assert.equal(noToken.status, 401, "owner token is required");

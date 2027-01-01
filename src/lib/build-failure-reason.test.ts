@@ -26,10 +26,11 @@ describe('buildFailureReason', () => {
     expect(buildFailureReason(jobs(['Verify candidate', 'success']))).toBe('');
   });
   // Real step times: Claude build 26 (refused key) and Codex build 53 (runner set-up) never started work.
-  it('says a builder never started instead of blaming the request size', () => {
+  it('says a builder stopped at set-up instead of blaming the request size', () => {
     const at = (started_at: string, completed_at: string) => ({ jobs: [{ steps: [{ name: 'Implement requested change', conclusion: 'failure', started_at, completed_at }] }] });
     const quick = buildFailureReason(at('2026-11-05T03:27:06Z', '2026-11-05T03:27:08Z'));
-    expect(quick).toContain('never started');
+    expect(quick).toContain('before useful work');
+    expect(quick).toContain('not proven');
     expect(quick).not.toContain('Split the request');
     expect(buildFailureReason(at('2026-11-01T19:18:54Z', '2026-11-01T19:22:39Z'))).toContain('Split the request');
   });

@@ -23,13 +23,16 @@ const VERB = `(?:${[...FORBIDDEN, ...FORBIDDEN.map(gerund)].join("|")})`;
 const GUARD = `(?:${alt(`limits? controls? requirements? checks? gates? protections? permissions? security budgets? credentials? secrets?
   approvals? rules? authentication authori[sz]ation sign-in polic(?:y|ies) functionality features? safeguards? caps? spending billing workflows?
   migrations? deployments? roles?`)})`;
-const NP = String.raw`(?:(?!${VERB}\b|(?:and|or|nor|but|then|unless|until|except)\b)[\w'’/-]+\s+){0,5}?(?:[\w'’]+-)*${GUARD}\b`;
-/** Words after the verb, up to the end of the clause. "and" is only crossed into another protected noun. */
-const OBJECT = String.raw`(?:\s+(?:and\s+${NP}|(?!(?:and|or|nor|but|then|instead|unless|until|except|so)\b)[\w'’/@#-]+))*`;
+/** Actions that must never be hidden inside someone else's limit ("do not publish delete the records"). */
+const DANGER = "(?:delet|drop|wip|purg|eras|remov|send|buy|purchas|subscrib|pay|charg|approv|authori[sz]|grant|revok|publish|deploy|releas|rotat|transfer|migrat|bypass|disabl|email|invit|notif|spend(?!ing\\b)|spent|expos|leak)\\w*";
+const NP = String.raw`(?:(?!${VERB}\b|${DANGER}\b|(?:and|or|nor|but|then|unless|until|except)\b)[\w'’][\w'’/-]*[ \t]+){0,5}?(?:[\w'’]+-)*${GUARD}\b`;
+/** Words after the verb, on the same line, up to the end of the clause. A dash, a slash on its own, a line
+ * break or a second dangerous action ends the reading, and then nothing is removed. */
+const OBJECT = String.raw`(?:[ \t]+(?:and[ \t]+${NP}|(?!(?:and|or|nor|but|then|instead|unless|until|except|so)\b|${DANGER}\b)[\w@#][\w'’/@#-]*))*`;
 const ITEM = String.raw`(?:${VERB}\b|${NP})`;
 const OWNER_HOLD = String.raw`(?:\s+(?:until|unless|before|without)\s+(?:i|john|the owner|owner|my|john['’]s|the owner['’]s)\b(?:\s+(?:has|have|explicitly|first|gives?|says?|explicit|own))*\s+(?:approv\w+|authori[sz]\w+|reviews?|confirms?|yes|so)(?:\s+(?:it|this|that|them))?)?`;
-const CLAUSE_END = String.raw`(?=\s*(?:[,.;:!?)\n]|$|(?:and|but|then|so)\b))`;
-const LIST = String.raw`(?:(?:\s*,\s*${ITEM})*\s*,?\s+(?:or|nor)\s+(?:${VERB}\b${OBJECT}|${NP}))?`;
+const CLAUSE_END = String.raw`(?=[ \t]*(?:[,.;:!?)\n]|$|(?:and|but|then|so)\b))`;
+const LIST = String.raw`(?:(?:[ \t]*,[ \t]*${ITEM}(?=[ \t]*(?:,|or\b|nor\b)))*[ \t]*,?[ \t]+(?:or|nor)[ \t]+(?:${VERB}\b${OBJECT}|${NP}))?`;
 const NEGATIVE = String.raw`\b(?:do\s+not|don['’]?t|never|must\s+not|may\s+not|should\s+not|cannot|not\s+to)\s+(?:(?:ever|automatically|auto|also|yet)[ -])?`;
 
 const PROHIBITION = new RegExp(`${NEGATIVE}${VERB}\\b${OBJECT}${LIST}${OWNER_HOLD}${CLAUSE_END}`, "gi");
@@ -80,8 +83,11 @@ export const loosensSpendingLimit = (text: string): string | null => LOOSENS_LIM
 export const withoutSpendingSubjects = (text: string): string => text.replace(SPEND_SUBJECT, " ");
 
 /** "permission failure" is a fault to repair; "change the permission" is not touched. */
+const PERMISSION_FAULT = /\bpermissions?\s+(?:failure|error|problem|issue)s?\b/gi;
+/** Any sign that access itself would change keeps the whole request held. */
+const CHANGES_ACCESS = /\b(?:giv|allow|open|widen|loosen|elevat|escalat|admin|root|sudo|chmod|everyone|anyone|public|unrestrict|full access|disabl|bypass|chang|updat|set|add|remov|creat)\w*\b[^.;\n]{0,60}\b(?:permissions?|access|rights?|privileges?|sandbox|everyone|anyone)\b|\b(?:admin|root|sudo|chmod|777)\b/i;
 export const withoutPermissionFaults = (text: string): string =>
-  text.replace(/\bpermissions?\s+(?:failure|error|problem|issue)s?\b/gi, " ");
+  CHANGES_ACCESS.test(text.replace(PERMISSION_FAULT, " ")) ? text : text.replace(PERMISSION_FAULT, " ");
 
 /* ------------------------- limits that are not "stop" ------------------------- */
 

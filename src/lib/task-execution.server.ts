@@ -38,7 +38,7 @@ export const readExecution = (text: string): Execution | null => {
 export const MAX_BUILD_TRIES = 3;
 export function nextRetry(evidence: string, execution: Execution, state: string, detail: string): { evidence: string; reason: string } | null {
   if (execution.builder !== 'codex' || !execution.runId || !FAILED_RUN_STATES.has(state) || state === 'cancelled') return null;
-  if (/never started|not allowed to change|no usable code change|refused before any work/.test(detail)) return null;
+  if (/before useful work|not allowed to change|no usable code change|refused before any work/.test(detail)) return null;
   const history = `${execution.prior}\n${splitLeadingJson(evidence).tail}`;
   const failed = [...new Set(history.match(/\[failed-run \w+ \d+ \w+\]/g) ?? [])];
   if (failed.length + 1 >= MAX_BUILD_TRIES) return null;
@@ -118,7 +118,7 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
     const kept = task.evidence.replace(/\n?\[elsie-claim [^\]]*\]/g, '');
     const evidence = hasQueueMarker(kept, chosen) ? kept : (kept ? kept + '\n' : '') + queueMarker(chosen, new Date().toISOString());
     const held = await deps.workbench.rest<ManagerTask[]>(token, 'PATCH', `${path}&evidence=eq.${encodeURIComponent(claimText)}&status=not.in.(done,cancelled)`, {
-      status: 'open', worker: BUILDER_LABEL[chosen], evidence, result: '', waiting_reason: live.detail.slice(0, 500), updated_at: new Date().toISOString(),
+      status: 'open', worker: BUILDER_LABEL[chosen], evidence, result: '', waiting_reason: live.detail.slice(0, 300), updated_at: new Date().toISOString(),
     });
     return { ...live, detail: live.detail + (held.ok && firstRow(held.data) ? ' It is saved in the queue and starts by itself then, as long as autopilot is on.' : ' It could not be put back in the queue; check the task.') };
   }

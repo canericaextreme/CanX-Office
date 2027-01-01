@@ -54,7 +54,7 @@ describe('Astra to Codex connection', () => {
     expect(result.runs?.[0]).toMatchObject({ id: 42, state: 'queued', url: 'https://github.com/canericaextreme/CanX-Office/actions/runs/42' });
     const [url, init] = vi.mocked(d.fetch).mock.calls[1]!;
     expect(url).toBe('https://api.github.com/repos/canericaextreme/CanX-Office/actions/workflows/canx-codex.yml/dispatches');
-    expect(JSON.parse(String(init?.body))).toEqual({ ref: 'main', inputs: { request: 'Build a clearer office task list' } });
+    expect(JSON.parse(String(init?.body))).toEqual({ ref: 'main', inputs: { spend_ref: expect.stringMatching(/^build-/), request: 'Build a clearer office task list' } });
     expect(String(init?.body)).not.toContain('private-owner-session');
   });
   it('does not add another paid job while a build is active', async () => {

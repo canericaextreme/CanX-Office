@@ -1,11 +1,17 @@
 name: CanX Codex build
-run-name: CanX Codex build ${{ github.run_number }}
+# The reference lets the Office find this exact run even if GitHub's answer was lost.
+run-name: CanX Codex build ${{ github.run_number }}${{ inputs.spend_ref && format(' [{0}]', inputs.spend_ref) || '' }}
 on:
   workflow_dispatch:
     inputs:
       request:
         description: Owner's office build request
         required: true
+        type: string
+      spend_ref:
+        description: Office spending reference
+        required: false
+        default: ''
         type: string
 permissions: {}
 concurrency:
@@ -16,6 +22,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && vars.CANX_CODEX_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      spend: ${{ steps.spend.outputs.spend }}
     permissions:
       contents: read
     steps:
@@ -44,15 +52,48 @@ jobs:
             'OWNER REQUEST:', request
           ].join('\n'));
           JS
+      # Codex has no spending cap of its own, so its requests go through a meter that stops at US$1.90.
+      # It starts from main's own copy before Codex runs, and if it stops, Codex cannot reach OpenAI at all.
+      - name: Check OpenAI key and start spending meter
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          BUILD_CAP_USD: '1.90'
+        run: |
+          code=000
+          for try in 1 2 3; do
+            code=$(printf 'header = "Authorization: Bearer %s"' "$OPENAI_API_KEY" | curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -K - https://api.openai.com/v1/models || echo 000)
+            case "$code" in 2*|401|403) break ;; esac
+            sleep 5
+          done
+          case "$code" in
+            2*) ;;
+            401|403) echo "::error title=OpenAI key refused::OpenAI refused the key saved in GitHub (HTTP $code). Nothing was built or spent. John: replace the OPENAI_API_KEY secret in GitHub Actions."; exit 1 ;;
+            *) echo "::error title=OpenAI not confirmed::OpenAI did not confirm the key (HTTP $code), so nothing was built or spent. It is safe to try again later."; exit 1 ;;
+          esac
+          cp scripts/codex/budget-proxy.mjs "$RUNNER_TEMP/meter.mjs"
+          env -u OPENAI_API_KEY RUNNER_TRACKING_ID="" nohup node "$RUNNER_TEMP/meter.mjs" > "$RUNNER_TEMP/meter.log" 2>&1 &
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:18777/spent && exit 0; sleep 0.5; done
+          echo "::error title=Spending meter::The spending meter did not start, so nothing was built or spent."; exit 1
       - name: Implement requested change
         id: codex
         uses: openai/codex-action@v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          responses-api-endpoint: http://127.0.0.1:18777/v1/responses
+          model: gpt-6.1-sol
           prompt-file: /tmp/canx-codex-prompt.txt
           output-file: /tmp/canx-codex-result.md
           sandbox: workspace-write
           safety-strategy: drop-sudo
+      - name: Record spending
+        id: spend
+        if: always()
+        run: |
+          if state=$(curl -sf --max-time 10 http://127.0.0.1:18777/spent); then
+            echo "spend=$(jq -r '.spent * 10000 | ceil / 10000' <<<"$state" | xargs printf '%.4f')" >> "$GITHUB_OUTPUT"
+            why=$(jq -r '.refused' <<<"$state")
+            if [ -n "$why" ]; then echo "::warning title=Codex spending meter::$why"; fi
+          fi
       # No write credentials or production credentials are given to the coding job.
       - name: Verify candidate
         run: |
@@ -96,3 +137,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/codex/propose.mjs
+  # The job's name carries the real cost, so the Office can read it with the access it already has.
+  spend:
+    name: "Spend record: US$${{ needs.build.outputs.spend || '?' }}"
+    needs: build
+    if: always() && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: echo "Recorded."

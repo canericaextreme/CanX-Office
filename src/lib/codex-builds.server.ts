@@ -2,7 +2,7 @@
 import type { OwnerVerification } from './canx-backend.server';
 import { buildChangeStatus } from './build-change-status';
 import { withDiagnosticDeliverable } from './build-request-language';
-import { actualCentsFromJobs, type BuildSpend } from './office-spending';
+import type { BuildSpend } from './office-spending';
 import { buildFailureReason } from './build-failure-reason';
 import { newBuildGitHubTrace, traceBuildGitHubRequest, readBuildGitHubJson, buildGitHubFailure, buildGitHubHttpFailure, type BuildGitHubTrace } from './build-github-diagnostic';
 export const CODEX_REPO = 'canericaextreme/CanX-Office';
@@ -15,6 +15,8 @@ export interface CodexBuildDeps {
   fetch: typeof fetch;
   /** Office spending ledger. Without it no paid build is sent. */
   spend?: BuildSpend;
+  /** Stable reference for a request that already has its own id. */
+  spendRef?: string;
 }
 export interface CodexBuildResult { ok: boolean; detail: string; runs?: { id: number; title: string; state: string; url: string }[]; evidence?: string; waitingForFunds?: boolean; }
 const missing = 'Codex builds are not connected yet. Configure the private GitHub connection and enable the build workflow after its OpenAI key and spending limit are set.';
@@ -71,8 +73,7 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
         } catch { /* keep the plain status */ }
         if (state === 'failure') detail += buildFailureReason(jobsBody);
       }
-      // The real cost replaces the amount held; an unknown cost keeps the full amount.
-      if (ended && deps.spend) await deps.spend.settle(token, runId, state, actualCentsFromJobs(jobsBody));
+      if (ended && deps.spend) await deps.spend.settle(token, runId, state);
       return { ok: true, detail, runs: [{ id: runId, title: plain(run.display_title), state, url }] };
     }
     if (prNumber !== undefined) {
@@ -101,13 +102,16 @@ export async function codexBuildsWith(deps: CodexBuildDeps, token: string, reque
     if (runs.some((r: {state: string}) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.state))) return denied('A Codex build is already queued or running. Check its result before starting another.');
     // The one money check: inside the saved allowance it goes, otherwise it waits for money (never for a new approval).
     if (!deps.spend) return denied('The Office spending record is not connected, so no build was sent.');
-    const spendRef = `build-${crypto.randomUUID()}`;
+    const spendRef = deps.spendRef ?? `build-${crypto.randomUUID()}`;
     const money = await deps.spend.reserve(token, 'codex', spendRef);
     if (!money.allowed) return { ok: false, detail: money.detail, ...(money.waiting ? { waitingForFunds: true } : {}) };
-    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: withDiagnosticDeliverable(request.trim()) } }) });
+    if (!await deps.spend.begin(token, spendRef)) {
+      await deps.spend.release(token, spendRef);
+      return denied('The start of this build could not be recorded, so it was not sent.');
+    }
+    const sent = await api(deps, `/actions/workflows/${CODEX_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { spend_ref: spendRef, request: withDiagnosticDeliverable(request.trim()) } }) });
     if (!sent.ok) {
-      // A 4xx means GitHub refused it, so nothing was spent. Anything else may have started: keep the money held.
-      if (sent.status >= 400 && sent.status < 500) await deps.spend.release(token, spendRef);
+      // The money stays held until the server has checked with GitHub that no build exists, then it comes back by itself.
       return denied('GitHub did not accept the Codex build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
     }
     // The current GitHub API returns the exact dispatched run. Never attach

@@ -2,7 +2,7 @@
 import type { OwnerVerification } from './canx-backend.server';
 import { buildChangeStatus } from './build-change-status';
 import { withDiagnosticDeliverable } from './build-request-language';
-import { actualCentsFromJobs, type BuildSpend } from './office-spending';
+import type { BuildSpend } from './office-spending';
 import { buildFailureReason } from './build-failure-reason';
 import { newBuildGitHubTrace, traceBuildGitHubRequest, readBuildGitHubJson, buildGitHubFailure, buildGitHubHttpFailure, type BuildGitHubTrace } from './build-github-diagnostic';
 export const CLAUDE_REPO = 'canericaextreme/CanX-Office';
@@ -17,6 +17,8 @@ export interface ClaudeBuildDeps {
   fetch: typeof fetch;
   /** Office spending ledger. Without it no paid build is sent. */
   spend?: BuildSpend;
+  /** Stable reference for a request that already has its own id. */
+  spendRef?: string;
   maxBudgetUsd: number | undefined;
 }
 export interface ClaudeBuildResult { ok: boolean; detail: string; runs?: { id: number; title: string; state: string; url: string }[]; evidence?: string; waitingForFunds?: boolean; }
@@ -67,7 +69,7 @@ export async function claudeBuildsWith(deps: ClaudeBuildDeps, token: string, req
       }
       const ended = run.status === 'completed';
       let jobsBody: unknown = null;
-      if (state === 'failure' || (ended && deps.spend)) {
+      if (state === 'failure') {
         // Best effort: a failed read keeps the plain "failure" status.
         try {
           const jobs = await api(deps, `/actions/runs/${runId}/jobs?per_page=10`, trace);
@@ -75,8 +77,7 @@ export async function claudeBuildsWith(deps: ClaudeBuildDeps, token: string, req
         } catch { /* keep the plain status */ }
         if (state === 'failure') detail += buildFailureReason(jobsBody);
       }
-      // The real cost replaces the amount held; an unknown cost keeps the full amount.
-      if (ended && deps.spend) await deps.spend.settle(token, runId, state, actualCentsFromJobs(jobsBody));
+      if (ended && deps.spend) await deps.spend.settle(token, runId, state);
       return { ok: true, detail, runs: [{ id: runId, title: plain(run.display_title), state, url }] };
     }
     if (prNumber !== undefined) {
@@ -111,13 +112,16 @@ export async function claudeBuildsWith(deps: ClaudeBuildDeps, token: string, req
     if (runs.some((r: {state: string}) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.state))) return denied('A Claude build is already queued or running. Check its result before starting another.');
     // The one money check: inside the saved allowance it goes, otherwise it waits for money (never for a new approval).
     if (!deps.spend) return denied('The Office spending record is not connected, so no build was sent.');
-    const spendRef = `build-${crypto.randomUUID()}`;
+    const spendRef = deps.spendRef ?? `build-${crypto.randomUUID()}`;
     const money = await deps.spend.reserve(token, 'claude', spendRef);
     if (!money.allowed) return { ok: false, detail: money.detail, ...(money.waiting ? { waitingForFunds: true } : {}) };
-    const sent = await api(deps, `/actions/workflows/${CLAUDE_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: withDiagnosticDeliverable(request.trim()), max_budget_usd: String(deps.maxBudgetUsd) } }) });
+    if (!await deps.spend.begin(token, spendRef)) {
+      await deps.spend.release(token, spendRef);
+      return denied('The start of this build could not be recorded, so it was not sent.');
+    }
+    const sent = await api(deps, `/actions/workflows/${CLAUDE_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { spend_ref: spendRef, request: withDiagnosticDeliverable(request.trim()), max_budget_usd: String(deps.maxBudgetUsd) } }) });
     if (!sent.ok) {
-      // A 4xx means GitHub refused it, so nothing was spent. Anything else may have started: keep the money held.
-      if (sent.status >= 400 && sent.status < 500) await deps.spend.release(token, spendRef);
+      // The money stays held until the server has checked with GitHub that no build exists, then it comes back by itself.
       return denied('GitHub did not accept the Claude build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
     }
     // The current GitHub API returns the exact dispatched run. Never attach

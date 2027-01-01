@@ -32,6 +32,11 @@ export async function officeMcpWorkWith(deps:OfficeWorkServiceDeps,token:string,
   const confirmed=missing.length===0&&appended.length+alreadySaved.length===sent.length&&(Array.isArray(list)?list.length:0)>=(saved.countAfter??0);
   return {confirmed,appended,alreadySaved,notConfirmed:missing,countBefore:saved.countBefore,countAfter:saved.countAfter,readBackCount:Array.isArray(list)?list.length:0,detail:confirmed?'Receipts saved and read back. Saved receipts were not changed.':'Receipts were not confirmed by read-back. Read Finance before retrying with the same ids.'};
  }
+ case 'read_office_messages':return rpc('canx_message_inbox',{_thread:args['thread']??null,_acknowledge:true});
+ case 'send_office_message':return rpc('canx_message_send',{_to:args['to'],_kind:args['kind'],_body:args['body'],_reply_to:args['replyTo']??null,_ref:args['ref'],_task:args['taskId']??null});
+ case 'start_office_project':return rpc('canx_project_start',{_task:args['taskId'],_objective:args['objective']??''});
+ case 'read_office_project':return rpc('canx_project_read',{_task:args['taskId']??null});
+ case 'resume_office_project':return {resumed:await rpc('canx_project_resume',{_task:args['taskId']})};
  case 'read_office_skills':return {version:SKILLS_REGISTRY_VERSION,skills:args['id']?OFFICE_SKILLS.filter(s=>s.id===args['id']):OFFICE_SKILLS};
  case 'open_office_file':{
   const result=await rpc('canx_office_records',{_collection:'office_files',_id:args['id'],_limit:1}) as {records?:{data:Record<string,unknown>}[]};

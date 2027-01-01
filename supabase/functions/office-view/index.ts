@@ -20,6 +20,12 @@ const CLEANUP_POLICY: OidcPolicy = {
   workflowRef: `${REPO}/.github/workflows/office-view-cleanup.yml@refs/heads/main`,
   events: ["schedule", "workflow_dispatch"],
 };
+/** Elsie's background worker: GitHub's own proof that main's scheduled workflow is calling. No stored secret. */
+const WORKER_POLICY: OidcPolicy = {
+  audience: "canx-elsie-worker", repository: REPO, ref: "refs/heads/main",
+  workflowRef: `${REPO}/.github/workflows/elsie-scheduled-poll.yml@refs/heads/main`,
+  events: ["schedule", "workflow_dispatch", "workflow_run"],
+};
 const BUCKET = "office-captures";
 const T = { signal: () => AbortSignal.timeout(15_000) };
 
@@ -127,6 +133,13 @@ Deno.serve(async (req) => {
       if (!proof.ok) throw new BrokerError("oidc_invalid");
       await purgeExpired();
       return json(200, { ok: true });
+    }
+    if (route === "worker") {
+      const proof = await verifyGithubOidc(token, WORKER_POLICY, { jwks, now: deps.now });
+      if (!proof.ok) throw new BrokerError("oidc_invalid");
+      const op = body["op"], args = body["args"];
+      if (typeof op !== "string" || !args || typeof args !== "object" || Array.isArray(args)) throw new BrokerError("bad_request");
+      return json(200, { ok: true, result: await deps.callService("canx_worker", { _op: op, _args: args }) });
     }
     switch (route) {
       // Runner (proven by the workflow's own GitHub identity token; no stored secret).

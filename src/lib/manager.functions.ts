@@ -1,6 +1,7 @@
 import { isElsieContinuation, continueElsieTaskWith } from "./elsie-continuation.server";
 import { fixElsieName } from "./elsie-name";
 import { managerBuilderHandoff } from "./manager-builder-handoff";
+import { officeProjectTool, projectStatusText } from "./office-projects";
 import { sha256Hex } from "./sha256";
 /**
  * Office Manager server adapter — FAIL CLOSED.
@@ -305,7 +306,7 @@ async function realDeps(provider: "openai" | "anthropic" = "openai"): Promise<Ma
       }
       const live = await import("@/lib/office-live-context.server");
       const { officeRpc, spendStatusText } = await import("./office-spending");
-      const [context, money] = await Promise.all([live.buildLiveOfficeContext({
+      const [context, money, projects] = await Promise.all([live.buildLiveOfficeContext({
         config,
         token,
         // The owner's email address is never sent to the provider.
@@ -314,8 +315,8 @@ async function realDeps(provider: "openai" | "anthropic" = "openai"): Promise<Ma
         model: model ?? "",
         includeReceiptDetails,
         rest: backend.restRequest,
-      }), officeRpc(config)(token, "canx_spend_status", {}).catch(() => ({ ok: false, body: null }))]);
-      return context.ok ? { ...context, text: `${context.text}\n\n${spendStatusText(money.body)}` } : context;
+      }), officeRpc(config)(token, "canx_spend_status", {}).catch(() => ({ ok: false, body: null })), officeRpc(config)(token, "canx_project_read", {}).catch(() => ({ ok: false, body: null }))]);
+      return context.ok ? { ...context, text: `${context.text}\n\n${spendStatusText(money.body)}\n\n${projectStatusText(projects.body)}` } : context;
     },
     // Bound wrapper, not a detached `fetch` reference — a bare global fetch
     // can fail before any HTTP response in the server runtime.
@@ -403,6 +404,9 @@ const TOOLS = [
   { type: "function" as const, name: "start_codex_build", description: "Send John's explicit current request for an office code build or fix to Codex (the default builder). Use only when John asks to build or change code and has not named Claude, never for discussion or examples. Creates a draft change, never publishes. Do not resubmit an uncertain result.", parameters: { type: "object", additionalProperties: false, properties: {} } },
   { type: "function" as const, name: "start_claude_build", description: "Send John's explicit current request for an office code build or fix to the Claude builder. Use only when John names Claude as the builder in his current request. The server re-checks his words; it never switches builders and never falls back to Codex. Creates a draft change, never publishes.", parameters: { type: "object", additionalProperties: false, properties: {} } },
   { type: "function" as const, name: "release_next_elsie_task", description: "When John explicitly says to release the next queued Claude/Codex task now, refresh the builder's linked runs and start exactly one task John queued for that builder. Never releases if status is unreadable, any run is active, any task is in progress, or the task was attempted before. Queued tasks also start on their own at the start of John's next turn once the builder is free, so this is rarely needed.", parameters: { type: "object", additionalProperties: false, required: ["builder"], properties: { builder: { type: "string", enum: ["claude", "codex"] } } } },
+  { type: "function" as const, name: "start_office_project", description: "When John asks you to take a saved Office task from start to finish, run it as your own project: you plan it, delegate writing and draft builds, have the other company check each step, retry failures and report back. It continues in the background with the Office closed while autopilot is on, inside John's spending limits. Use the exact saved task id. Never merges or publishes.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
+  { type: "function" as const, name: "read_office_projects", description: "Read your background projects: every step, who has it, what is stuck and why, when your background worker was last seen, and messages waiting for John. Read-only.", parameters: { type: "object", additionalProperties: false, properties: {} } },
+  { type: "function" as const, name: "resume_office_project", description: "When John says a blocker is fixed, continue a stopped project. Finished steps are kept.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
   { type: "function" as const, name: "check_elsie_queue", description: "Read the durable Work Board queue for a named builder: tasks John queued, in order, and what is in progress. Never sends work, changes tasks, or assumes the builder is idle.", parameters: { type: "object", additionalProperties: false, required: ["builder"], properties: { builder: { type: "string", enum: ["claude", "codex"] } } } },
   { type: "function" as const, name: "execute_task", description: "When John explicitly asks to carry out a saved task, submit its stored scope to the fixed CanX Office builder (Codex unless John names Claude in his current request). Only green Office code changes are supported. Do not use for status questions, examples, research, email or external projects. Already attempted tasks are never retried or sent to the other builder.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
   { type: "function" as const, name: "check_task_execution", description: "Read the exact GitHub build linked to a saved task, using the builder recorded on that task, and update its evidence. For a task handed to a full Claude worker it reports Claude's real progress (waiting, building, change open, merged, live, or needs John) instead. A failed small Claude build is handed to a full Claude worker automatically. Never starts a build. Successful candidates still require review and deployment verification.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
@@ -1556,6 +1560,10 @@ async function executeToolCalls(
         const lines = [...step.finished, step.started ? step.started.detail : step.detail];
         textAdditions.push(lines.join(" "));
         actionResults.push({name:call.name,risk:"green",status:step.started?.ok ? "pending" : "stopped",detail:lines.join(" ")});
+      } else if (call.name === "start_office_project" || call.name === "read_office_projects" || call.name === "resume_office_project") {
+        const detail = await officeProjectTool(workbench, accessToken, call.name, String(call.arguments["task_id"] ?? ""));
+        textAdditions.push(detail.text);
+        actionResults.push({ name: call.name, risk: "green", status: detail.ok ? "done" : "stopped", detail: detail.text });
       } else if (call.name === "check_elsie_queue") {
         const builder = String(call.arguments["builder"] ?? "");
         const memory = await loadManagerMemoryWith(workbench, accessToken);

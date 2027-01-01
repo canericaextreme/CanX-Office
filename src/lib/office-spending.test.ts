@@ -3,7 +3,7 @@ import { directBuildRefusal } from "./builder-choice";
 import { claudeBuildsWith } from "./claude-builds.server";
 import { codexBuildsWith } from "./codex-builds.server";
 import type { WorkbenchDeps } from "./manager-work.functions";
-import { actualCentsFromJobs, buildSpendWith, readSpendDecision, roomShortage, spendStatusText, type Rpc } from "./office-spending";
+import { buildSpendWith, readSpendDecision, roomShortage, spendStatusText, usdFromJobs, type Rpc } from "./office-spending";
 import { officeWorkBuildWith } from "./office-work.server";
 import { protectedBuildMatchOf } from "./protected-actions";
 import { advanceElsieQueueWith, executeTaskWith, nextRetry, readExecution } from "./task-execution.server";
@@ -17,7 +17,7 @@ const json = (value: unknown, status = 200) => new Response(status === 204 ? nul
  * scripts/office-db/spending-authority.nodetest.mjs. */
 function office({ dayLimit = 1000, monthLimit = 50000, autopilot = "on" } = {}) {
   const tasks = new Map<string, Record<string, any>>();
-  const ledger: { ref: string; cents: number; run?: number; settled: boolean }[] = [];
+  const ledger: { ref: string; cents: number; run?: number; begun?: boolean; settled: boolean }[] = [];
   const runs: { id: number; status: string; conclusion: string | null; usd?: string; stepSeconds?: number }[] = [];
   const approvals: unknown[] = [];
   let carried = 0, nextRun = 500, github = 200;
@@ -31,9 +31,10 @@ function office({ dayLimit = 1000, monthLimit = 50000, autopilot = "on" } = {}) 
       ledger.push({ ref: String(a["_ref"]), cents, settled: false });
       return { ok: true, body: { allowed: true } };
     }
+    if (name === "canx_begin_build") { const r = ledger.find(x => x.ref === a["_ref"] && !x.begun); if (r) r.begun = true; return { ok: true, body: !!r }; }
     if (name === "canx_attach_build") ledger.find(r => r.ref === a["_ref"])!.run = Number(a["_run"]);
-    if (name === "canx_release_build") { const r = ledger.find(x => x.ref === a["_ref"] && !x.run); if (r) r.cents = 0; }
-    if (name === "canx_settle_build") { const r = ledger.find(x => x.run === a["_run"]); if (r) { r.settled = true; if (a["_actual"] !== null) r.cents = Number(a["_actual"]); } }
+    if (name === "canx_release_build") { const r = ledger.find(x => x.ref === a["_ref"] && !x.begun); if (r) r.cents = 0; }
+    if (name === "canx_settle_build") { const r = ledger.find(x => x.run === a["_run"]); if (r) r.settled = true; expect(Object.keys(a)).toEqual(["_run", "_outcome"]); }
     if (name === "canx_spend_status") return { ok: true, body: { ok: true, day: { limit: dayLimit, left: dayLimit - used(), resets_at: reset }, month: { limit: monthLimit, left: monthLimit - carried - used(), resets_at: reset } } };
     return { ok: true, body: true };
   };
@@ -76,7 +77,9 @@ function office({ dayLimit = 1000, monthLimit = 50000, autopilot = "on" } = {}) 
     buildClaude: (t: string, r?: string, p?: number, id?: number) => { kind = "claude"; return claudeBuildsWith({ ...common, maxBudgetUsd: 2 }, t, r, p, id); } };
   return { deps, tasks, ledger, runs, approvals, fetcher, rpc, used, common,
     add: (n: number, worker = "Claude", evidence = "") => tasks.set(TASK(n), { id: TASK(n), owner_id: OWNER, title: `Fix the relay handler ${n}`, detail: "Repair the retry handling in the relay.", project: "CanX Office", risk: "green", status: "open", worker, evidence, waiting_reason: "", created_at: `2027-01-01T00:00:0${n}Z`, updated_at: "1" }),
-    finish: (id: number, conclusion: string, usd?: string, stepSeconds?: number) => Object.assign(runs.find(r => r.id === id)!, { status: "completed", conclusion, usd, stepSeconds }),
+    /** The server worker's verified receipt, which is the only thing that lowers a cost. */
+    receipt: (id: number, cents: number) => { ledger.find(r => r.run === id)!.cents = cents; },
+    finish: (id: number, conclusion: string, stepSeconds?: number) => Object.assign(runs.find(r => r.id === id)!, { status: "completed", conclusion, stepSeconds }),
     nextDay: () => { carried += used(); ledger.length = 0; },
     dispatches: () => fetcher.mock.calls.filter(c => String(c[0]).endsWith("/dispatches")).length,
     setGithub: (s: number) => { github = s; } };
@@ -88,7 +91,7 @@ describe("the daily allowance is the authorization", () => {
     for (const n of [1, 2, 3]) {
       o.add(n);
       expect((await executeTaskWith(o.deps, "t", TASK(n), false, "claude")).ok).toBe(true);
-      o.finish(499 + n, "success", "1.15");
+      o.finish(499 + n, "success"); o.receipt(499 + n, 173);
       await executeTaskWith(o.deps, "t", TASK(n), true);
     }
     expect(o.dispatches()).toBe(3);
@@ -126,7 +129,7 @@ describe("the daily allowance is the authorization", () => {
     const o = office({ dayLimit: 500 });
     o.add(1); o.add(2, "Claude", "[elsie-queue claude 2027-01-01T00:00:00.000Z]");
     await executeTaskWith(o.deps, "t", TASK(1), false, "claude");
-    o.finish(500, "success", "0.40");
+    o.finish(500, "success"); o.receipt(500, 60);
     const step = await advanceElsieQueueWith(o.deps, "t", "claude", true);
     expect(step.started?.ok).toBe(true);
   });
@@ -161,7 +164,7 @@ describe("retries without a new approval", () => {
     const o = office();
     o.add(1, "Codex");
     await executeTaskWith(o.deps, "t", TASK(1), false, "codex");
-    o.finish(500, "failure", undefined, 11);
+    o.finish(500, "failure", 11);
     await advanceElsieQueueWith(o.deps, "t", "codex", true);
     expect(o.dispatches()).toBe(1);
   });
@@ -173,11 +176,13 @@ describe("retries without a new approval", () => {
 });
 
 describe("money is only held for what was really sent", () => {
-  it("gives it back when GitHub refuses, keeps it when the outcome is unknown", async () => {
-    const o = office(); o.add(1); o.setGithub(422);
-    await executeTaskWith(o.deps, "t", TASK(1), false, "claude"); expect(o.used()).toBe(0);
-    const p = office(); p.add(1); p.setGithub(503);
-    await executeTaskWith(p.deps, "t", TASK(1), false, "claude"); expect(p.used()).toBe(300);
+  it("keeps it held after any answer that is not a confirmed run, until the server proves nothing arrived", async () => {
+    for (const status of [403, 422, 503]) { const o = office(); o.add(1); o.setGithub(status); await executeTaskWith(o.deps, "t", TASK(1), false, "claude"); expect(o.used()).toBe(300); }
+  });
+  it("does not send when the start cannot be recorded, and gives the money back", async () => {
+    const o = office(), spend = { ...o.common.spend, begin: async () => false };
+    expect((await claudeBuildsWith({ ...o.common, spend, maxBudgetUsd: 2 }, "t", "Claude, fix the relay handler")).ok).toBe(false);
+    expect(o.dispatches()).toBe(0); expect(o.used()).toBe(0);
   });
   it("sends nothing when the ledger is missing or cannot be reached", async () => {
     const o = office();
@@ -197,9 +202,9 @@ describe("money is only held for what was really sent", () => {
     expect(r).toMatchObject({ waitingForFunds: true });
   });
   it("reads the real cost the builder recorded", () => {
-    expect(actualCentsFromJobs({ jobs: [{ name: "build" }, { name: "Spend record: US$0.0042" }] })).toBe(1);
-    expect(actualCentsFromJobs({ jobs: [{ name: "Spend record: US$?" }] })).toBeNull();
-    expect(actualCentsFromJobs(null)).toBeNull();
+    expect(usdFromJobs({ jobs: [{ name: "build" }, { name: "Spend record: US$0.0042" }] })).toBe(0.0042);
+    expect(usdFromJobs({ jobs: [{ name: "Spend record: US$?" }] })).toBeNull();
+    expect(usdFromJobs(null)).toBeNull();
   });
 });
 
