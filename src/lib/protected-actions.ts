@@ -10,7 +10,7 @@
  * assurance level; this file only classifies the operation.
  */
 
-import { withoutApprovalSubjects, withoutPermissionFaults, withoutStatedLimits } from "./build-request-language";
+import { loosensSpendingLimit, withoutApprovalSubjects, withoutPermissionFaults, withoutSpendingSubjects, withoutStatedLimits } from "./build-request-language";
 
 export const PROTECTED_ACTION_CATEGORIES = [
   "owner_approval",
@@ -102,8 +102,11 @@ export function protectedBuildMatchOf(request: string): { category: ProtectedAct
     /\b(?:do\s+not|don['’]t|never|must\s+not|not\s+to|no)\s+(?:(?:auto(?:matically)?|automatically)[ -]?)?publish\b(?![^.;!?\n]*\b(?:unless|except)\b)/g,
     "",
   );
-  const approvalText = withoutApprovalSubjects(ownerApprovalScope(text));
+  const approvalText = withoutApprovalSubjects(ownerApprovalScope(withoutSpendingSubjects(text)));
+  const raisesLimit = loosensSpendingLimit(text);
+  if (raisesLimit) return { category: "purchase", word: raisesLimit };
   const roleText = withoutPermissionFaults(text);
+  const moneyText = withoutSpendingSubjects(text);
   const first = (scope: string, words: string[]) => words.reduce<string | null>((hit, word) => hit ?? wholeWord(scope, word), null);
   // Getting around sign-in or authorisation is never routine, and "authorization" itself is not in the word list.
   const evades = /\b(?:bypass|disabl|skip|weaken|circumvent)\w*\b[^.;\n]{0,60}\b(?:authori[sz]ation|authentication)\b/.exec(text)?.[0];
@@ -113,7 +116,7 @@ export function protectedBuildMatchOf(request: string): { category: ProtectedAct
       ? /\bpublish\b/.exec(publishText)?.[0]
       : category === "owner_approval"
         ? first(approvalText, CATEGORY_WORDS.owner_approval)
-        : first(category === "role_ownership" ? roleText : text, CATEGORY_WORDS[category]);
+        : first(category === "role_ownership" ? roleText : category === "purchase" ? moneyText : text, CATEGORY_WORDS[category]);
     if (word) return { category, word };
   }
   return null;

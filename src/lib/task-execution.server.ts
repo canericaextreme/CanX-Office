@@ -6,6 +6,7 @@ import { BUILDER_LABEL, type OfficeBuilder } from './builder-choice';
 import { splitLeadingJson } from './task-receipt';
 import { ACTIVE_RUN_STATES, MAX_QUEUED_PER_BUILDER, hasQueueMarker, queueMarker, queuedTasksFor, selectElsieQueueTask } from './elsie-task-queue';
 import { AUTOPILOT_NOTE_ID, autopilotCommand, autopilotDetail, parseAutopilot, type AutopilotMode } from './autopilot';
+import { roomShortage } from './office-spending';
 import { FAILED_RUN_STATES, hasTakeover, newTakeoverNoteDetail, parseTakeoverNote, takeoverMarker, takeoverNoteId, takeoverStatusText, pickupTimingText, type ChangeState, type TakeoverReason } from './claude-takeover';
 
 type BuildFn = (token: string, request?: string, prNumber?: number, runId?: number) => Promise<CodexBuildResult>;
@@ -30,6 +31,21 @@ export const readExecution = (text: string): Execution | null => {
   } catch { return null; }
 };
 
+/** John, 1 Jan 2027: a failed build may be tried again inside the allowance, without a new approval.
+ * Only a confirmed failure, never an uncertain submission. At most three tries, and never when trying
+ * again cannot help. A failed Claude build already goes to a full Claude worker instead.
+ */
+export const MAX_BUILD_TRIES = 3;
+export function nextRetry(evidence: string, execution: Execution, state: string, detail: string): { evidence: string; reason: string } | null {
+  if (execution.builder !== 'codex' || !execution.runId || !FAILED_RUN_STATES.has(state) || state === 'cancelled') return null;
+  if (/never started|not allowed to change|no usable code change|refused before any work/.test(detail)) return null;
+  const history = `${execution.prior}\n${splitLeadingJson(evidence).tail}`;
+  const failed = [...new Set(history.match(/\[failed-run \w+ \d+ \w+\]/g) ?? [])];
+  if (failed.length + 1 >= MAX_BUILD_TRIES) return null;
+  const marks = [...failed, `[failed-run ${execution.builder} ${execution.runId} ${state}]`, queueMarker(execution.builder, new Date().toISOString())];
+  return { evidence: marks.join('\n'), reason: `Try ${failed.length + 1} of ${MAX_BUILD_TRIES} failed (run ${execution.runId}). Queued to try again by itself while autopilot is on; no approval needed.` };
+}
+
 export async function executeTaskWith(deps: TaskExecutionDeps, token: string, taskId: string, checkOnly = false, builder?: OfficeBuilder, preclaimed = false): Promise<CodexBuildResult> {
   const owner = await deps.workbench.verifyOwner(token);
   if (!owner.ok) return { ok: false, detail: owner.message };
@@ -53,10 +69,12 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
     const state = live.runs?.find(r => r.id === execution.runId)?.state;
     if (!state) return { ok: false, detail: 'No matching run evidence returned. Task status was left unchanged.' };
     const active = ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(state);
+    const retry = nextRetry(task.evidence, execution, state, live.detail);
     // Successful candidates await review, not a claim that the Office changed.
     const saved = await deps.workbench.rest<ManagerTask[]>(token, 'PATCH', `${path}&evidence=eq.${encodeURIComponent(task.evidence)}&status=not.in.(done,cancelled)`, {
       status: active ? 'in_progress' : 'open', result: live.detail.slice(0, 2000),
-      evidence: JSON.stringify({ ...execution, state }) + splitLeadingJson(task.evidence).tail, updated_at: new Date().toISOString(),
+      ...(retry ? { waiting_reason: retry.reason } : {}),
+      evidence: retry ? retry.evidence : JSON.stringify({ ...execution, state }) + splitLeadingJson(task.evidence).tail, updated_at: new Date().toISOString(),
     });
     const checked = { ...live, detail: live.detail + (saved.ok && firstRow(saved.data) ? ' Task evidence updated; completion remains unverified.' : ' Task record was not updated; it may have changed during this check.') };
     // 21 Oct: a failed small Claude build goes to a full Claude worker at once,
@@ -66,7 +84,7 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
         .catch((): CodexBuildResult => ({ ok: false, detail: 'Handing it to a full Claude worker did not go through; ask me to give it to Claude.' }));
       return { ...checked, detail: `The small Claude builder could not finish this (run ${execution.runId}: ${state}). ${handed.detail}` };
     }
-    return checked;
+    return retry && saved.ok && firstRow(saved.data) ? { ...checked, detail: `${checked.detail} ${retry.reason}` } : checked;
   }
   if (task.status === 'done' || task.status === 'cancelled') return { ok: false, detail: 'That task is already finished; nothing was started.' };
   if (execution && builder && execution.builder !== builder) return { ok: false, detail: `A build attempt was already recorded with ${BUILDER_LABEL[execution.builder]}. It was not sent to ${BUILDER_LABEL[builder]}; check the existing attempt instead.` };
@@ -95,6 +113,15 @@ export async function executeTaskWith(deps: TaskExecutionDeps, token: string, ta
   let live: CodexBuildResult;
   try { live = await run(token, request); }
   catch { live = { ok: false, detail: 'Submission could not be confirmed. Nothing was retried.' }; }
+  if (live.waitingForFunds) {
+    // Nothing was sent. Keep the job in the builder's queue so it starts by itself when money is available.
+    const kept = task.evidence.replace(/\n?\[elsie-claim [^\]]*\]/g, '');
+    const evidence = hasQueueMarker(kept, chosen) ? kept : (kept ? kept + '\n' : '') + queueMarker(chosen, new Date().toISOString());
+    const held = await deps.workbench.rest<ManagerTask[]>(token, 'PATCH', `${path}&evidence=eq.${encodeURIComponent(claimText)}&status=not.in.(done,cancelled)`, {
+      status: 'open', worker: BUILDER_LABEL[chosen], evidence, result: '', waiting_reason: live.detail.slice(0, 500), updated_at: new Date().toISOString(),
+    });
+    return { ...live, detail: live.detail + (held.ok && firstRow(held.data) ? ' It is saved in the queue and starts by itself then, as long as autopilot is on.' : ' It could not be put back in the queue; check the task.') };
+  }
   const runId = live.runs?.[0]?.id;
   const linked = live.ok && Number.isSafeInteger(runId) && (runId ?? 0) > 0;
   const next: Execution = { ...pending, state: linked ? 'queued' : 'submission_unconfirmed', ...(linked && runId !== undefined ? { runId } : {}) };
@@ -255,6 +282,10 @@ export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: stri
       return { builder, checked: true, finished, detail: "Automatic release held: " + gate.detail };
     }
   }
+  // Look before claiming, so a job waiting for money stays quietly in line. The reservation itself still decides.
+  const status = await deps.workbench.rest<unknown>(token, 'POST', 'rpc/canx_spend_status', {}).catch(() => null);
+  const short = status?.ok ? roomShortage(status.data, builder) : null;
+  if (short) return { builder, checked: true, finished, detail: `"${task.title}" is ${short}` };
   const outcome = await executeQueuedElsieTaskWith(deps, token, task.id, builder, true);
   const run = outcome.runs?.[0];
   return { builder, checked: true, finished,

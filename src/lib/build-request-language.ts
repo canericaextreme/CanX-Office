@@ -64,6 +64,21 @@ export function withoutApprovalSubjects(text: string): string {
   return LOOSENS_APPROVAL.test(text) ? text : text.replace(APPROVAL_SUBJECT, " ");
 }
 
+/* ------------------------- spending as a subject ------------------------- */
+
+/** Raising or removing a limit is always John's decision. */
+const LOOSENS_LIMIT = /\b(?:rais|increas|remov|bypass|disabl|ignor|lift|doubl|tripl|unlimit|circumvent|overrid|exceed|get(?:ting)? around|turn(?:ing)? off)\w*\b[^.;\n]{0,60}\b(?:limit|allowance|budget|cap|ceiling)s?\b|\b(?:chang|alter|modif|adjust|updat|edit|set)\w*\b[^.;\n]{0,40}\b(?:spend(?:ing)?|billing|payment)\s+(?:limit|allowance|budget|cap|ceiling)s?\b(?!\s+(?:card|label|heading|text|page|panel|display)\b)/i;
+const SPEND_WORD = String.raw`(?:spend(?:ing)?|billing|payments?|charges?)`;
+const SPEND_SUBJECT = new RegExp([
+  // "the spending ledger", "billing summary card"
+  String.raw`\b${SPEND_WORD}\s+(?:ledger|track(?:er|ing)|reports?|limits?|allowance|authority|approvals?|authori[sz]ations?|records?|checks?|status|dashboard|card|screen|page|panel|summary|totals?|history|rules?)\b`,
+  // "track actual spending", "show this month's spending"
+  String.raw`\b(?:track|show|report|display|measure|record|count|summari[sz]e|monitor)(?:s|ing)?\s+(?:(?!and\b|then\b|or\b)[\w'’-]+\s+){0,4}?(?:spending|billing)\b`,
+].join("|"), "gi");
+export const loosensSpendingLimit = (text: string): string | null => LOOSENS_LIMIT.exec(text)?.[0] ?? null;
+/** "Track spending" is work on a screen or record; "spend more" is not touched. */
+export const withoutSpendingSubjects = (text: string): string => text.replace(SPEND_SUBJECT, " ");
+
 /** "permission failure" is a fault to repair; "change the permission" is not touched. */
 export const withoutPermissionFaults = (text: string): string =>
   text.replace(/\bpermissions?\s+(?:failure|error|problem|issue)s?\b/gi, " ");

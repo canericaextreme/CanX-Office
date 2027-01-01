@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { openLedger } from '../../tests/spend-fixture';
 import { codexBuildsWith, type CodexBuildDeps } from './codex-builds.server';
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
-const setup = (): CodexBuildDeps => ({ enabled: true, githubToken: 'private-github-key', verify: vi.fn().mockResolvedValue({ ok: true, userId: 'owner', aal: 'aal2', email: '' }), fetch: vi.fn() });
+const setup = (): CodexBuildDeps => ({ enabled: true, githubToken: 'private-github-key', verify: vi.fn().mockResolvedValue({ ok: true, userId: 'owner', aal: 'aal2', email: '' }), fetch: vi.fn(), spend: openLedger() });
 describe('Astra to Codex connection', () => {
   it('checks the connection without dispatching a build when no runs exist', async () => {
     const d = setup();
