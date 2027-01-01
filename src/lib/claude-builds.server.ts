@@ -1,6 +1,7 @@
 /** Server-only GitHub build bridge. No credentials or owner tokens enter job inputs. */
 import type { OwnerVerification } from './canx-backend.server';
 import { buildChangeStatus } from './build-change-status';
+import { withDiagnosticDeliverable } from './build-request-language';
 import { buildFailureReason } from './build-failure-reason';
 import { newBuildGitHubTrace, traceBuildGitHubRequest, readBuildGitHubJson, buildGitHubFailure, buildGitHubHttpFailure, type BuildGitHubTrace } from './build-github-diagnostic';
 export const CLAUDE_REPO = 'canericaextreme/CanX-Office';
@@ -100,7 +101,7 @@ export async function claudeBuildsWith(deps: ClaudeBuildDeps, token: string, req
     }
     // Serialize paid jobs. Do not retry a timed-out dispatch: it may have reached GitHub.
     if (runs.some((r: {state: string}) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.state))) return denied('A Claude build is already queued or running. Check its result before starting another.');
-    const sent = await api(deps, `/actions/workflows/${CLAUDE_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: request.trim(), max_budget_usd: String(deps.maxBudgetUsd) } }) });
+    const sent = await api(deps, `/actions/workflows/${CLAUDE_WORKFLOW}/dispatches`, trace, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { request: withDiagnosticDeliverable(request.trim()), max_budget_usd: String(deps.maxBudgetUsd) } }) });
     if (!sent.ok) return denied('GitHub did not accept the Claude build. Check Actions access and the workflow configuration.' + buildGitHubHttpFailure(sent, trace));
     // The current GitHub API returns the exact dispatched run. Never attach
     // an unrelated "latest" run to a task, and never redispatch on parse failure.
