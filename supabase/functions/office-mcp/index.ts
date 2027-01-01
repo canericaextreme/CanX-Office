@@ -26,6 +26,11 @@ Deno.serve(request => {
     issuer: `${url}/auth/v1`,
     authorize: token => authorizeOfficeMcp({url,publishableKey:key},token),
     work: (token,name,args)=>officeMcpWorkWith({url,key,serviceKey:Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),fetch:(input,init)=>fetch(input,init)},token,name,args),
+    inbox: async token => {
+      const r = await fetch(`${url}/rest/v1/rpc/canx_message_inbox`, { method: "POST", headers: { apikey: key, Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ _thread: null, _acknowledge: false }), redirect: "error", signal: AbortSignal.timeout(5000) });
+      if (!r.ok) throw Error("Messages unavailable");
+      return r.json();
+    },
     plan: () => structuredClone(plan),
     ...(viewBackend ? { view: (token: string, name: string, args: Record<string, unknown>) => runViewTool(viewBackend, token, name, args, Date.now(), briefs) } : {}),
     status: async token => {

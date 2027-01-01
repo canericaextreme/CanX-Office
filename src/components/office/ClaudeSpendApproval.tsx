@@ -50,13 +50,13 @@ export function ClaudeSpendApproval() {
   return <Card className="mt-4 border-canx-yellow/60 bg-card">
     <CardHeader><CardTitle className="text-base">Claude Second Eyes — one review</CardTitle></CardHeader>
     <CardContent className="space-y-3">
-      <p className="text-sm text-muted-foreground">Approve one read-only whole-office review. The existing AI budget reserves {reservation}; this is an estimate, not a guaranteed provider charge. Claude cannot change the office or approve spending.</p>
+      <p className="text-sm text-muted-foreground">Run one read-only whole-office review. It uses about {reservation} of your existing AI budget; this is an estimate. Claude cannot change the office.</p>
       <Textarea aria-label="Instructions for Claude's office review" placeholder="Anything you want Claude to check (optional)" maxLength={4000} value={instructions} onChange={event => setInstructions(event.target.value)} />
       <Button className="border border-canx-yellow bg-canx-yellow text-black hover:bg-canx-yellow/80" disabled={busy || !session.stepUpComplete} onClick={() => void run()}>
-        {busy ? "Claude is reviewing…" : `Approve and run one review — reserve ${reservation}`}
+        {busy ? "Claude is reviewing…" : `Run one review (about ${reservation})`}
       </Button>
-      {!session.stepUpComplete && <p className="text-sm">Confirm your authenticator in the account menu to approve this review.</p>}
-      <p className="text-xs text-muted-foreground">This authorizes one Anthropic review within existing office limits. It does not buy OpenAI voice credit, raise any limit, or start recurring reviews.</p>
+      {!session.stepUpComplete && <p className="text-sm">Confirm your authenticator in the account menu to run this review.</p>}
+      <p className="text-xs text-muted-foreground">This runs one Anthropic review within existing office limits. It does not buy OpenAI voice credit, raise any limit, or start recurring reviews.</p>
       {notice && <p role="status" className="text-sm">{notice}</p>}
       {incomplete && <div><p className="font-medium">Incomplete review</p><p className="whitespace-pre-wrap text-sm">{incomplete}</p></div>}
     </CardContent>

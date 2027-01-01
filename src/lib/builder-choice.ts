@@ -4,7 +4,8 @@
  * Codex stays the default when John has not named Claude.
  */
 import { classifyManagerRisk } from "./manager-work.functions";
-import { officeBuildProtectedCategory, CHANGE_WORDS } from "./codex-task-handoff";
+import { officeBuildProtectedMatch, CHANGE_WORDS } from "./codex-task-handoff";
+import { DIAGNOSE_WORDS, REPAIR_WORDS, namesEngineeringTarget, withoutSideLimits } from "./build-request-language";
 import { isClaudeStatusCommand, isCodexStatusCommand } from "./codex-status-command";
 
 export type OfficeBuilder = "codex" | "claude";
@@ -45,7 +46,15 @@ const COMMAND_PREFIX = String.raw`^(?:please\s+)?(?:(?:only\s+)?(?:claude|codex|
 const CHANGE = String.raw`(?:prepare|draft|put together|work on|broaden|${CHANGE_WORDS})`;
 const BUILD_INTENT = new RegExp(`${COMMAND_PREFIX}${CHANGE}\\b|^(?:please\\s+)?(?:have|ask) (?:claude|codex|elsie) (?:to )?${CHANGE}\\b`, "i");
 // Explicit builder dispatch wording: "Start a new Codex build to repair ...".
-const DIRECT_START = new RegExp(`${COMMAND_PREFIX}(?:start|launch|submit|run|kick off)\\s+(?:a |the )?(?:new |fresh )?(?:(?:codex|claude)\\s+)?build\\s+to\\s+(?:build|implement|fix|repair|change|update|add|remove)\\b`, 'i');
+const BUILD_KIND = String.raw`(?:(?:codex|claude|diagnostic|repair|maintenance|back-?end|infrastructure|regression|test)\s+){0,2}`;
+const DIRECT_START = new RegExp(`${COMMAND_PREFIX}(?:start|launch|submit|run|kick off)\\s+(?:a |the )?(?:new |fresh )?${BUILD_KIND}build\\s+to\\s+(?:build|implement|fix|repair|change|update|add|remove|${REPAIR_WORDS}|${DIAGNOSE_WORDS})\\b`, 'i');
+// 1 Jan 2027: engineering work John authorises by name ("Claude, diagnose …", "harden the relay").
+// The sentence must name a technical target. Finding a cause alone also needs a named builder, so
+// "Elsie, investigate the error" stays a question for her and never becomes paid work.
+const REPAIR_INTENT = new RegExp(`${COMMAND_PREFIX}(?:${REPAIR_WORDS})\\b`, "i");
+const DIAGNOSE_INTENT = new RegExp(`${COMMAND_PREFIX}(?:${DIAGNOSE_WORDS})\\b`, "i");
+const hasEngineeringIntent = (text: string): boolean => sentences(text).some(part => namesEngineeringTarget(part)
+  && (REPAIR_INTENT.test(part) || (DIAGNOSE_INTENT.test(part) && /\b(?:claude|codex)\b/i.test(text))));
 export const isDirectBuildCommand = (request: string): boolean =>
   sentences(request).some(part => DIRECT_START.test(part));
 const TASK_INTENT = new RegExp(`${COMMAND_PREFIX}(?:prepare|draft|put together|work on|broaden|execute|carry out|run|start|do|begin|pass|kick off) (?:the |this |my |that |whatever )?(?:saved |existing |waiting )?(?:task|job|work|assignment)\\b|${COMMAND_PREFIX}(?:send|submit) (?:the |this |my )?(?:saved |existing )?(?:task|job) to (?:elsie|claude|codex|the builder)\\b`, "i");
@@ -70,7 +79,7 @@ const sentences = (text: string): string[] =>
 const clauses = (text: string): string[] =>
   sentences(text).flatMap(part => [part, ...part.split(/,\s+/).slice(1).map(c => c.replace(OPENER, "").trim())]).filter(Boolean);
 /** Any sentence of John's request is a direct change instruction or a clear wish for one. */
-const hasBuildIntent = (text: string): boolean => clauses(text).some(part => BUILD_INTENT.test(part) || DESIRE.test(part) || PROCEED_WITH.test(part));
+const hasBuildIntent = (text: string): boolean => hasEngineeringIntent(text) || clauses(text).some(part => BUILD_INTENT.test(part) || DESIRE.test(part) || PROCEED_WITH.test(part));
 /** Carrying out a saved task: a run/pass/resume command, a spoken "do it", or John saying the change itself again. */
 const hasTaskIntent = (text: string): boolean => hasBuildIntent(text) || clauses(text).some(part => TASK_INTENT.test(part) || FOLLOWUP_TASK_INTENT.test(part) || FOLLOW_UP.test(part));
 
@@ -88,11 +97,14 @@ export const requestAsksToQueue = (request: string): boolean =>
 
 /** Treat clear handoffs as actions, without overriding explicit stop conditions. */
 export const requestIsDiscussionOnly = (request: string): boolean => {
-  const text = request.trim();
+  // "Do not create duplicate tasks" limits the work; it does not stop it.
+  const text = withoutSideLimits(request.trim());
   const explicitStop = /\b(?:do not|don't|don’t|never|must not|no)\s+(?:prepare|draft|put together|work on|broaden|pass|assign|queue|hand off|build|start|send|submit|execute|run|act|create|save|make changes)\b|\b(?:not yet|read[ -]?only|hypothetical(?:ly)?|for example|just (?:asking|checking|discussing|planning))\b|\bput (?:it |that |this |them |everything |the [\w'’ -]{1,30}?)?on (?:pause|hold)\b|\b(?:hold off|pause (?:it|that|this))\b|^(?:okay,?\s+)?stop\b|(?:^|[,;.:]\s*|\bbut\s+|\band\s+)(?:okay,?\s+)?(?:wait|pause)\b(?!\s+(?:button|time|timer|screen|icon|label))/i;
   if (explicitStop.test(text) || /^no[,:]\s*(?:please\s+)?(?:prepare|draft|put together|work on|broaden|pass|send|assign|queue)\b/i.test(text)) return true;
   if (EXPLICIT_HANDOFF.test(text) && !/\b(?:what if|suppose|imagine|how (?:would|could|to)|should (?:we|I)|just discuss(?:ing)?|discuss whether)\b/i.test(text)) return false;
-  return DISCUSSION.test(text);
+  // "Fix the relay and explain the cause" is an order; "Explain how to fix it" is not.
+  const ordered = BUILD_INTENT.test(sentences(text)[0] ?? "") || DIRECT_START.test(sentences(text)[0] ?? "");
+  return DISCUSSION.test(ordered ? text.replace(/\bexplain\b|\bhow to\b/gi, " ") : text);
 };
 
 /** Intake advice only. Never grants permission or replaces action-specific guards.
@@ -136,9 +148,9 @@ export function directBuildRefusal(request: string, builder: OfficeBuilder): str
   if (requestIsDiscussionOnly(request)) return "That reads as discussion or an example, so no build was started.";
   if (taskIntakeKind(request) === "owner-decision") return "This request requires the existing owner decision check; no build was started.";
   if (taskIntakeKind(request) === "preparation") return "This is preparation for Elsie, not an Office code build; use the existing task intake.";
-  if (!hasBuildIntent(text) && !isDirectBuildCommand(text)) return "I couldn't tell what to change on the screen, so I didn't start a build. Tell me the change, like \"move the Claude button down a bit\".";
+  if (!hasBuildIntent(text) && !isDirectBuildCommand(text)) return "I couldn't find a change or repair to make in that, so I didn't start a build. Tell me the change, like \"move the Claude button down a bit\", or the repair, like \"Claude, fix the relay error handling\".";
   if (classifyManagerRisk(`start_${builder}_build`, request) !== "green") return "This request is not green-light work, so no build was started.";
-  const protectedCategory = officeBuildProtectedCategory(stripBuilderHandoffPrefix(request));
-  if (protectedCategory) return `This request includes a protected action (${protectedCategory}), so no build was started.`;
+  const held = officeBuildProtectedMatch(stripBuilderHandoffPrefix(request));
+  if (held) return `This request includes a protected action (${held.category}), so no build was started.${held.word ? ` The word that caused it: "${held.word}".` : ""}`;
   return null;
 }

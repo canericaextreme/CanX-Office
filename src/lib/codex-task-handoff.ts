@@ -5,21 +5,27 @@
  */
 import type { CodexBuildResult } from "./codex-builds.server";
 import type { RiskLevel } from "./manager-work.functions";
-import { protectedBuildCategoryOf } from "./protected-actions";
+import { protectedBuildMatchOf } from "./protected-actions";
 import { touchesLegal } from "./autopilot";
+import { looksLikeCodeRepair } from "./build-request-language";
 
 /** Ignore only standalone routing instructions to our fixed internal builder.
  * Keep the original request intact for execution, and retain every other
  * protected-action check (including external sends in the same request).
  */
 export function officeBuildProtectedCategory(request: string): string | null {
+  return officeBuildProtectedMatch(request)?.category ?? null;
+}
+
+/** Same check, naming the word that caused it (null word: a legal matter). */
+export function officeBuildProtectedMatch(request: string): { category: string; word: string | null } | null {
   const scope = request.replace(
     /(^|[.!?\n])([ \t]*)(?:send|submit) (?:it |this task |the task )?to (?:the )?(?:builder|codex|claude)(?: (?:once(?: only)?|only once))?[ \t]*(?=[.!?\n]|$)/gi,
     "$1$2",
   );
   // 21 Oct 2026: legal matters wait for John, like money.
-  if (touchesLegal(scope)) return "legal";
-  return protectedBuildCategoryOf(scope);
+  if (touchesLegal(scope)) return { category: "legal", word: null };
+  return protectedBuildMatchOf(scope);
 }
 
 export interface CodexHandoffGate {
@@ -49,7 +55,8 @@ const SOURCE_TARGETS = /\b(file|component|function|test)\b|\b(?:src|docs|public)
 export function looksLikeOfficeCodeChange(text: string): boolean {
   const t = text.trim();
   if (t.length < 10 || /\?\s*$/.test(t)) return false;
-  return CHANGE_VERBS.test(t) && (UI_TARGETS.test(t) || SOURCE_TARGETS.test(t));
+  // 1 Jan 2027: repairs to the Office's own code count too, not only its screens.
+  return (CHANGE_VERBS.test(t) && (UI_TARGETS.test(t) || SOURCE_TARGETS.test(t))) || looksLikeCodeRepair(t);
 }
 
 export function shouldHandOffToCodex(g: CodexHandoffGate): boolean {

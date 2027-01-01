@@ -120,9 +120,9 @@ export async function callRelayProvider(deps: RelayDeps, c: Colleague, system: s
 }
 
 /** Live `manager_tasks.result` / `.evidence` CHECK limit (characters). */
-export const TASK_TEXT_LIMIT = 2000;
+export const TASK_TEXT_LIMIT = 7000;
 /** Upper bound for one colleague reply (unchanged). */
-export const MAX_REPLY_CHARS = 1800;
+export const MAX_REPLY_CHARS = 3600;
 /** Smallest reply room worth a paid call; below this the task counts as full. */
 export const MIN_REPLY_CHARS = 200;
 /** Room reserved in the receipt for the provider's response id. */
@@ -189,7 +189,8 @@ export async function relayToColleagueWith(deps: RelayDeps, input: RelayInput): 
     }),
   ]);
 
-  // Live task result/evidence constraints are 2000 characters each. Reserve the
+  // Live task result/evidence constraints allow 20,000 characters (raised 1 Jan 2027); the relay's
+  // own save function allows 8,000, so 7,000 keeps a margin. Longer exchanges use the Office message records. Reserve the
   // room actually left on THIS task BEFORE any paid call (reply + marker, claim
   // + receipt) and tell the colleague that exact limit. Existing history is
   // never shortened; long conversations belong in per-request Brain records.

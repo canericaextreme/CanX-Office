@@ -522,6 +522,24 @@
       "audience": "office-status",
       "summary": "Implemented local Work Board state filters and compact task details, with John decision tasks first. No publication or production checks; date-based numbering excluded.",
       "evidence": "src/routes/_office/work-board.tsx; Work Board decision/filter, decision helper and task evidence tests: 24 passed; TypeScript check passed. Device and signed-in acceptance unverified."
+    },
+    {
+      "id": "2027-01-01-bridge-status-recovery",
+      "at": "2027-01-01T17:33:46Z",
+      "actor": "ChatGPT",
+      "kind": "action",
+      "audience": "office-status",
+      "summary": "Prepared draft bridge resilience after HTTP 503; current status lookup recovered independently. Original request claim absent; no paid retry.",
+      "evidence": "Current published revision 7645e9f; status lookup succeeded and exact request UUID c47f84b2-5d7d-4f18-a32b-4c15d61d0277 not present in claim ledger. HTTP 503 is not emitted by application route's normal error handling; upstream cause not verified. Draft adds one bounded read-only recovery attempt on transient status failure and safe diagnostics; no replay of writes, grant or credential changes. Five offline bridge checks passed; not live deployed."
+    },
+    {
+      "id": "2027-01-01-office-independence-prepared",
+      "at": "2027-01-01T22:15:00Z",
+      "actor": "Claude",
+      "kind": "action",
+      "audience": "office-status",
+      "summary": "Prepared one combined release for independent operation: build gate, spending ledger, metered Codex builds, background worker, durable messages and independent checking. Not merged, not live; autopilot stays stopped.",
+      "evidence": "docs/office-independence-release.md; full test suite, throwaway-Postgres tests, typecheck, build and function bundles passed locally. Real paid builds, live database, live worker and external-assistant messages not yet tested."
     }
   ]
 }

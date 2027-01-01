@@ -1,3 +1,5 @@
+> Superseded on 1 January 2027 by `office-independence-release.md`. Kept for history; do not follow these steps.
+
 # Elsie 10-hour runner operational rollout — phase 4
 The GitHub workflow in this PR schedules a five-minute poll, but **is disabled by default**. Do not set `ELSIE_WORKER_ENABLED=true` until all of these are true:
 1. The secure `elsie-extended-worker` Supabase Edge Function is deployed, tested, bound to one project, using a narrowly scoped service credential. Do not reuse user MFA/session JWT or broad admin token in the Actions secret. There is **no such function in this PR**.

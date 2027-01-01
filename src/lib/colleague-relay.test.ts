@@ -46,14 +46,20 @@ describe('colleague relay', () => {
     expect(r).toMatchObject({ ok: false, diagnostic: `provider_http_400:${expected}` });
     expect(JSON.stringify(r)).not.toContain('PRIVATE');
   });
-  it('refuses task capacity overflow before charging, using the actual 2000-character database limit', async () => {
-    for (const full of [{ result: 'x'.repeat(1750) }, { evidence: 'x'.repeat(1700) }]) {
+  it('refuses task capacity overflow before charging, using the relay\'s own 7,000-character limit', async () => {
+    for (const full of [{ result: 'x'.repeat(6750) }, { evidence: 'x'.repeat(6700) }]) {
       const f = fixture(); const orig = f.rest.getMockImplementation()!;
       f.rest.mockImplementation(async (...args) => args[2].startsWith('manager_tasks') ? { ok: true, data: [{ ...base, ...full }] } : orig(...args));
       expect(await relayToColleagueWith(f.deps, input())).toMatchObject({ ok: false, step: 'check task room', detail: expect.stringContaining('no room') });
       expect(f.fetchImpl).not.toHaveBeenCalled(); expect(f.deps.workbench.reserve).not.toHaveBeenCalled();
       expect(f.rest.mock.calls.some(c => c[1] === 'PATCH')).toBe(false);
     }
+  });
+  it('saves a full reply on a task that was already full under the old 2,000-character limit (John, 1 Jan 2027)', async () => {
+    const f = fixture('claude', { result: 'x'.repeat(1990), evidence: 'y'.repeat(1990) });
+    f.fetchImpl.mockImplementation(async () => Response.json({ id: 'msg_1', stop_reason: 'end_turn', content: [{ type: 'text', text: 'z'.repeat(3000) }] }));
+    expect(await relayToColleagueWith(f.deps, input())).toMatchObject({ ok: true, text: 'z'.repeat(3000) });
+    expect(f.row().result.endsWith('z'.repeat(3000))).toBe(true);
   });
   it('relay_to_colleague completes on a saved green task that already has result and evidence history', async () => {
     const savedResult = 'Earlier build notes for the welcome page. '.repeat(15).trim();
@@ -65,11 +71,11 @@ describe('colleague relay', () => {
     expect(f.fetchImpl).toHaveBeenCalledTimes(1);
     const sent = JSON.parse((f.fetchImpl.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
     const limit = Number(/At most (\d+) characters/.exec(sent.system)?.[1]);
-    expect(limit).toBeGreaterThanOrEqual(200); expect(limit).toBeLessThanOrEqual(2000 - savedResult.length);
+    expect(limit).toBeGreaterThanOrEqual(200); expect(limit).toBeLessThanOrEqual(7000 - savedResult.length);
     const saved = f.row();
     expect(saved.result.startsWith(savedResult)).toBe(true); expect(saved.result).toContain('Claude reply');
     expect(saved.evidence.startsWith(savedEvidence)).toBe(true); expect(saved.evidence).toContain(`Relay receipt ${RID}: Anthropic response msg_1`);
-    expect(saved.result.length).toBeLessThanOrEqual(2000); expect(saved.evidence.length).toBeLessThanOrEqual(2000);
+    expect(saved.result.length).toBeLessThanOrEqual(7000); expect(saved.evidence.length).toBeLessThanOrEqual(7000);
     expect(saved.status).toBe('in_progress'); expect(saved.risk).toBe('green');
     const read = await readColleagueRepliesWith(f.deps, 'tok', 'task-1');
     expect(read.entries).toEqual([expect.objectContaining({ requestId: RID, state: 'replied', reply: 'Claude reply', receipt: expect.stringContaining('msg_1') })]);
@@ -123,7 +129,7 @@ describe('colleague relay', () => {
   });
   it('preserves recovery text if an unexpectedly long provider id makes the receipt too large', async () => {
     const f = fixture();
-    f.fetchImpl.mockImplementation(async () => Response.json({ id: 'msg_' + 'x'.repeat(2000), stop_reason: 'end_turn', content: [{ type: 'text', text: 'Full reply' }] }));
+    f.fetchImpl.mockImplementation(async () => Response.json({ id: 'msg_' + 'x'.repeat(7000), stop_reason: 'end_turn', content: [{ type: 'text', text: 'Full reply' }] }));
     expect(await relayToColleagueWith(f.deps, input())).toMatchObject({ ok: false, step: 'check reply', text: 'Full reply', receipt: expect.stringContaining('msg_') });
     expect(f.row().result).toBe(base.result);
     expect(f.rest.mock.calls.filter(c => c[1] === 'PATCH')).toHaveLength(1);
@@ -131,14 +137,14 @@ describe('colleague relay', () => {
     expect(f.fetchImpl).toHaveBeenCalledOnce();
   });
   it('uses the remaining reply space exactly and retains two saved replies without resending', async () => {
-    const f = fixture('claude', { result: 'Earlier '.repeat(150) });
+    const f = fixture('claude', { result: 'Earlier '.repeat(600) });
     f.fetchImpl.mockImplementation(async (_url?: unknown, init?: unknown) => {
       const body = JSON.parse((init as RequestInit).body as string);
       const limit = Number(/At most (\d+) characters/.exec(body.system)?.[1]);
       return Response.json({ id: 'msg_full', stop_reason: 'end_turn', content: [{ type: 'text', text: 'x'.repeat(limit) }] });
     });
     expect((await relayToColleagueWith(f.deps, input())).ok).toBe(true);
-    expect(f.row().result.length).toBe(2000);
+    expect(f.row().result.length).toBe(7000);
     const next = { ...input(), requestId: '22222222-2222-4333-8444-555555555555' };
     expect(await relayToColleagueWith(f.deps, next)).toMatchObject({ ok: false, step: 'check task room' });
     expect(f.fetchImpl).toHaveBeenCalledOnce();
@@ -151,8 +157,8 @@ describe('colleague relay', () => {
     expect(g.fetchImpl).toHaveBeenCalledTimes(2);
   });
   it('returns a full oversized response for recovery without silently cutting it or claiming saved success', async () => {
-    const f = fixture(); f.fetchImpl.mockImplementation(async () => Response.json({ id: 'msg_long', stop_reason: 'end_turn', content: [{ type: 'text', text: 'x'.repeat(1801) }] }));
-    expect(await relayToColleagueWith(f.deps, input())).toMatchObject({ ok: false, text: 'x'.repeat(1801), detail: expect.stringContaining('Nothing was truncated') });
+    const f = fixture(); f.fetchImpl.mockImplementation(async () => Response.json({ id: 'msg_long', stop_reason: 'end_turn', content: [{ type: 'text', text: 'x'.repeat(3601) }] }));
+    expect(await relayToColleagueWith(f.deps, input())).toMatchObject({ ok: false, text: 'x'.repeat(3601), detail: expect.stringContaining('Nothing was truncated') });
     expect(f.row().result).toBe(base.result);
   });
   it.each(['claude', 'chatgpt'] as const)('supplies canonical goal contents to %s without pasting them in the message', async colleague => {

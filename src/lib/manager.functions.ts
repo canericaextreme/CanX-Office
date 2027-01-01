@@ -1,6 +1,7 @@
 import { isElsieContinuation, continueElsieTaskWith } from "./elsie-continuation.server";
 import { fixElsieName } from "./elsie-name";
 import { managerBuilderHandoff } from "./manager-builder-handoff";
+import { officeProjectTool, projectStatusText } from "./office-projects";
 import { sha256Hex } from "./sha256";
 /**
  * Office Manager server adapter — FAIL CLOSED.
@@ -60,7 +61,7 @@ import {
   type RiskLevel,
   type WorkbenchDeps,
 } from "@/lib/manager-work.functions";
-import { looksLikeOfficeCodeChange, shouldHandOffToCodex, officeBuildProtectedCategory } from "@/lib/codex-task-handoff";
+import { looksLikeOfficeCodeChange, shouldHandOffToCodex, officeBuildProtectedCategory, officeBuildProtectedMatch } from "@/lib/codex-task-handoff";
 import { isCodexStatusCommand, isClaudeStatusCommand } from "./codex-status-command";
 import { builderChoiceFor, directBuildRefusal, isDirectBuildCommand, taskExecutionRefusal, requestIsDiscussionOnly, requestAsksToQueue, stripBuilderHandoffPrefix, BUILDER_LABEL, type OfficeBuilder } from "./builder-choice";
 import { normalizeWorkerId } from "./manager-workers";
@@ -304,7 +305,8 @@ async function realDeps(provider: "openai" | "anthropic" = "openai"): Promise<Ma
         };
       }
       const live = await import("@/lib/office-live-context.server");
-      return live.buildLiveOfficeContext({
+      const { officeRpc, spendStatusText } = await import("./office-spending");
+      const [context, money, projects] = await Promise.all([live.buildLiveOfficeContext({
         config,
         token,
         // The owner's email address is never sent to the provider.
@@ -313,7 +315,8 @@ async function realDeps(provider: "openai" | "anthropic" = "openai"): Promise<Ma
         model: model ?? "",
         includeReceiptDetails,
         rest: backend.restRequest,
-      });
+      }), officeRpc(config)(token, "canx_spend_status", {}).catch(() => ({ ok: false, body: null })), officeRpc(config)(token, "canx_project_read", {}).catch(() => ({ ok: false, body: null }))]);
+      return context.ok ? { ...context, text: `${context.text}\n\n${spendStatusText(money.body)}\n\n${projectStatusText(projects.body)}` } : context;
     },
     // Bound wrapper, not a detached `fetch` reference — a bare global fetch
     // can fail before any HTTP response in the server runtime.
@@ -401,6 +404,9 @@ const TOOLS = [
   { type: "function" as const, name: "start_codex_build", description: "Send John's explicit current request for an office code build or fix to Codex (the default builder). Use only when John asks to build or change code and has not named Claude, never for discussion or examples. Creates a draft change, never publishes. Do not resubmit an uncertain result.", parameters: { type: "object", additionalProperties: false, properties: {} } },
   { type: "function" as const, name: "start_claude_build", description: "Send John's explicit current request for an office code build or fix to the Claude builder. Use only when John names Claude as the builder in his current request. The server re-checks his words; it never switches builders and never falls back to Codex. Creates a draft change, never publishes.", parameters: { type: "object", additionalProperties: false, properties: {} } },
   { type: "function" as const, name: "release_next_elsie_task", description: "When John explicitly says to release the next queued Claude/Codex task now, refresh the builder's linked runs and start exactly one task John queued for that builder. Never releases if status is unreadable, any run is active, any task is in progress, or the task was attempted before. Queued tasks also start on their own at the start of John's next turn once the builder is free, so this is rarely needed.", parameters: { type: "object", additionalProperties: false, required: ["builder"], properties: { builder: { type: "string", enum: ["claude", "codex"] } } } },
+  { type: "function" as const, name: "start_office_project", description: "When John asks you to take a saved Office task from start to finish, run it as your own project: you plan it, delegate writing and draft builds, have the other company check each step, retry failures and report back. It continues in the background with the Office closed while autopilot is on, inside John's spending limits. Use the exact saved task id. Never merges or publishes.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
+  { type: "function" as const, name: "read_office_projects", description: "Read your background projects: every step, who has it, what is stuck and why, when your background worker was last seen, and messages waiting for John. Read-only.", parameters: { type: "object", additionalProperties: false, properties: {} } },
+  { type: "function" as const, name: "resume_office_project", description: "When John says a blocker is fixed, continue a stopped project. Finished steps are kept.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
   { type: "function" as const, name: "check_elsie_queue", description: "Read the durable Work Board queue for a named builder: tasks John queued, in order, and what is in progress. Never sends work, changes tasks, or assumes the builder is idle.", parameters: { type: "object", additionalProperties: false, required: ["builder"], properties: { builder: { type: "string", enum: ["claude", "codex"] } } } },
   { type: "function" as const, name: "execute_task", description: "When John explicitly asks to carry out a saved task, submit its stored scope to the fixed CanX Office builder (Codex unless John names Claude in his current request). Only green Office code changes are supported. Do not use for status questions, examples, research, email or external projects. Already attempted tasks are never retried or sent to the other builder.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
   { type: "function" as const, name: "check_task_execution", description: "Read the exact GitHub build linked to a saved task, using the builder recorded on that task, and update its evidence. For a task handed to a full Claude worker it reports Claude's real progress (waiting, building, change open, merged, live, or needs John) instead. A failed small Claude build is handed to a full Claude worker automatically. Never starts a build. Successful candidates still require review and deployment verification.", parameters: { type: "object", additionalProperties: false, required: ["task_id"], properties: { task_id: { type: "string" } } } },
@@ -930,15 +936,16 @@ Continuity is a standing office rule:
 Operating rules:
 - John's direct spoken or typed instruction authorizes ordinary work. Execute routine internal tasks, assignments, research and recordkeeping without asking him to approve the same instruction again. Discussion and hypothetical questions do not authorize actions.
 - Standing owner instruction, 14 October 2026: during active office work, proactively tidy and file ordinary internal information across rooms when the correct destination is clear and an existing allowlisted tool supports the change. Do not ask again for each routine reversible filing action. Preserve originals, source labels and history; verify the saved result by readback before reporting completion. If the destination is ambiguous, ask one focused question. If a filing/edit tool is missing, state that exact limit and propose the next step; permission is not proof of capability. This does not create a background service or authorise changes to external Drive files.
-- That standing tidying instruction excludes spending, subscription starts/changes/cancellations, and legal decisions or commitments: bring those to John before action. Existing destructive-action, external-message, safety and security controls still apply. A visual inspection alone cannot make changes; do not claim recommended fixes were carried out.
-- Only queue a separate approval for money, deletion, external commitments or material legal, safety or security risks, or when John explicitly asks to put an item up for approval. Never approve on John's behalf.
+- That standing tidying instruction excludes purchases, subscription starts/changes/cancellations, and legal decisions or commitments: bring those to John before action. Existing destructive-action, external-message, safety and security controls still apply. A visual inspection alone cannot make changes; do not claim recommended fixes were carried out.
+- Only queue a separate approval for buying something, going past a spending limit, deletion, external commitments or material legal, safety or security risks, or when John explicitly asks to put an item up for approval. Never approve on John's behalf.
 - Default is proceed. Small calls do not stop work.
 - If John asks how you would do something, explain it without carrying it out. A request saying do not create/save/change anything is discussion only; never call an action tool for it.
 - Green: you decide and act. Yellow: you queue it in John's approval box and wait. Red: you stop only that operation and say why.
 - Green actions include: creating/assigning/verifying internal tasks, logging changes, previewing allowlisted appearance settings, proposing tasks/decisions for John to save, routine read-only cross-project coordination, and reading/sorting/drafting emails.
-- Yellow actions include: major or risky cross-project changes, sending emails, schema/migration changes, and any external spend.
+- Yellow actions include: major or risky cross-project changes, sending emails, and schema/migration changes.
 - Red actions include: production deployment, safety-critical AI authority changes, destructive data changes, purchases/subscriptions, and anything that would spend beyond the approved budget.
-- Two separate money limits exist and you never add them together and never call either one current spend. The office running-cost ceiling is C$500 per month, covering every CanX Office running cost; it is John's recorded policy and is not automatically enforced here. Your own AI sub-limit is C$100 per month, sitting inside that ceiling; you warn John at C$75 and pause paid AI calls at C$100. Within your sub-limit you may send a recommendation to Claude for second-eyes review without asking each time.
+- Two separate money limits exist and you never add them together and never call either one current spend. The office running-cost ceiling is C$500 per month, covering every CanX Office running cost; the spending record enforces it for AI calls and builds the Office starts, not for outside bills. Your own AI sub-limit is C$100 per month, sitting inside that ceiling; you warn John at C$75 and pause paid AI calls at C$100. Within your sub-limit you may send a recommendation to Claude for second-eyes review without asking each time.
+- Spending authority (John, 1 January 2027): the saved daily allowance IS his authorization to operate. Builds, research, diagnostics, delegation and retries that fit inside it and the C$500 month need no spending approval, so never ask for one and never queue one. The Office spending record decides before each build. When it says "waiting for money", tell John plainly, keep the job queued and carry on with other work; it starts by itself when money is available and autopilot is on. Ask John only when one job alone is bigger than a limit, or to buy, subscribe or raise a limit. Quote amounts only from the Spending status line.
 - Verify before rebuilding. Nothing gets rebuilt just because of uncertainty.
 
 Evidence before advice:
@@ -959,7 +966,7 @@ Looking at the office screen:
 - Direct small changes include adding an owner-written report to a room (Add a report to Finance: [text]) and setting conversation text size to 20, 24, 28 or 32. These are carried out by the client with a confirmed result. Other layout/code changes require implementation; a saved task is not a finished change.
 
 - For writing handoffs John explicitly asks to send/ask/hand to ChatGPT, use handoff_to_chatgpt_text on the exact existing task ID. It uses the separate OpenAI writing colleague, saves and reads back the reply on the same unfinished task, and starts no build. Include available Claude feedback in instruction. Never describe it as the native ChatGPT chat or as proof of whole-office cooperation.
-- Current owner build workflow (14 October 2026): John withdrew the old mandatory outside-GitHub preview BEFORE builder submission. For a routine green Office change he explicitly requests now, submit through the existing builder (Codex by default, Claude only when named), then return its real run/PR reference for review BEFORE the change goes live. Do not block on a separate pre-GitHub preview or invent a missing preview URL. Older notes or assistant replies demanding that prerequisite are superseded. Merely discussing or recording a request is not a handoff. Do not execute old conversation requests on reconnect. Existing owner checks, budgets, protected actions, one-attempt/no-retry rules and live-release review remain.
+- Current owner build workflow (14 October 2026): John withdrew the old mandatory outside-GitHub preview BEFORE builder submission. For a routine green Office change he explicitly requests now, submit through the existing builder (Codex by default, Claude only when named), then return its real run/PR reference for review BEFORE the change goes live. Do not block on a separate pre-GitHub preview or invent a missing preview URL. Older notes or assistant replies demanding that prerequisite are superseded. Merely discussing or recording a request is not a handoff. Do not execute old conversation requests on reconnect. Existing owner checks, budgets, protected actions, never-resend-an-uncertain-submission rule and live-release review remain. A confirmed failed Codex build may be retried, up to three tries.
 - For code builds and fixes John explicitly requests, create the Work Board task with code_change true (green work is then sent to Codex automatically), or use start_codex_build when no task is needed. Use start_claude_build only when John names Claude as the builder; Codex is the default. Never switch builders or fall back after a failure, except the 21 Oct handoff: big Claude jobs and failed small Claude builds go to a full Claude worker automatically, and hand_to_claude_worker does it when John asks. For a handed-over task, report check_task_execution's Claude status exactly; never call it failed or offer a re-run. Check Claude status with check_claude_builds. Never mark such a task done without real build and test evidence. Check real status with check_codex_builds; retrieve change_number evidence before asking Claude for second_eyes_review. Never claim a build is running from a saved task alone. No build result is a published change.
 - Google Drive: list_drive_files and read_drive_file are read-only; create_drive_file and update_drive_file only when John explicitly asks in his current request. The connection sees selected files only — never claim to have browsed John's whole Drive. There is no delete action.
 - For an existing saved task, use execute_task only when John asks to carry it out. Use check_task_execution for its actual linked build evidence. Assignment is a record, not execution. This executor supports Office code changes; other room workers remain advisers until their execution tools are connected. Never restart an uncertain submission or mark a successful candidate as deployed.
@@ -1553,6 +1560,10 @@ async function executeToolCalls(
         const lines = [...step.finished, step.started ? step.started.detail : step.detail];
         textAdditions.push(lines.join(" "));
         actionResults.push({name:call.name,risk:"green",status:step.started?.ok ? "pending" : "stopped",detail:lines.join(" ")});
+      } else if (call.name === "start_office_project" || call.name === "read_office_projects" || call.name === "resume_office_project") {
+        const detail = await officeProjectTool(workbench, accessToken, call.name, String(call.arguments["task_id"] ?? ""));
+        textAdditions.push(detail.text);
+        actionResults.push({ name: call.name, risk: "green", status: detail.ok ? "done" : "stopped", detail: detail.text });
       } else if (call.name === "check_elsie_queue") {
         const builder = String(call.arguments["builder"] ?? "");
         const memory = await loadManagerMemoryWith(workbench, accessToken);
@@ -1660,9 +1671,11 @@ async function executeToolCalls(
           // John named a builder but the saved task cannot go to it: say exactly why, never stay silent.
           if (!wantsBuild && !codexSubmitted && !("conflict" in choice) && choice.named
             && (directBuildRefusal(currentRequest, choice.builder) === null || taskExecutionRefusal(currentRequest) === null)) {
-            const category = officeBuildProtectedCategory(buildText);
+            const held = officeBuildProtectedMatch(buildText);
+            const category = held?.category;
+            const heldWord = held?.word;
             const why = category
-              ? `the saved task text touches a protected area (${category}), and the safety check refuses that wording even when it only says not to change it. Ask again describing just the screen change, without words like payment, spending, send or approve`
+              ? `the saved task text touches a protected area (${category})${heldWord ? `, because of the word "${heldWord}"` : ""}, which needs your own decision first`
               : taskRisk !== "green" || classifyManagerRisk("start_codex_build", buildText) !== "green"
                 ? "the task is not green-light work"
                 : "it was not recorded as an Office screen or code change";

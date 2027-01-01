@@ -10,6 +10,8 @@
  * assurance level; this file only classifies the operation.
  */
 
+import { loosensSpendingLimit, withoutApprovalSubjects, withoutPermissionFaults, withoutSpendingSubjects, withoutStatedLimits } from "./build-request-language";
+
 export const PROTECTED_ACTION_CATEGORIES = [
   "owner_approval",
   "external_send",
@@ -76,10 +78,10 @@ export function ownerApprovalScope(text: string): string {
 // 21 Oct 2026, John ("fix her from start to finish"): build requests match whole words, so
 // "control" is not "role", "dropdown" is not "drop" and "ChatGPT" is not "charge".
 // Prefixes and endings still count: "unsubscribe", "redeploy", "deleting", "dropped".
-const wholeWord = (text: string, word: string): boolean => {
+const wholeWord = (text: string, word: string): string | null => {
   const base = word.replace(/_/g, "[ _]");
   const stem = word.endsWith("e") ? `|${base.slice(0, -1)}` : /[^aeiou][aeiou][bdgmnpt]$/.test(word) ? `|${base}${word.slice(-1)}` : "";
-  return new RegExp(String.raw`\b(?:un|re|pre|auto|mis)?-?(?:${base}${stem})(?:s|es|d|ed|ing|er|ers|ment|ments|ion|ions)?\b`).test(text);
+  return new RegExp(String.raw`\b(?:un|re|pre|auto|mis)?-?(?:${base}${stem})(?:s|es|d|ed|ing|er|ers|ment|ments|ion|ions)?\b`).exec(text)?.[0] ?? null;
 };
 // Deleting something on the screen ("delete the Claude button at the top") is a screen edit,
 // not deleting data. Any data word in the request keeps the deletion protected.
@@ -88,19 +90,34 @@ const DATA_WORDS = /\b(?:record|data|database|table|row|receipt|note|file|accoun
 const screenOnlyScope = (text: string): string => DATA_WORDS.test(text) ? text : text.replace(SCREEN_DELETE, " ");
 
 export function protectedBuildCategoryOf(request: string): ProtectedActionCategory | null {
-  const text = screenOnlyScope(request.toLowerCase());
+  return protectedBuildMatchOf(request)?.category ?? null;
+}
+
+/** The category and the exact word that caused it, so a refusal never leaves John guessing.
+ * 1 Jan 2027: clearly stated limits ("do not deploy or spend") are not requests to do those things.
+ */
+export function protectedBuildMatchOf(request: string): { category: ProtectedActionCategory; word: string } | null {
+  const text = withoutStatedLimits(screenOnlyScope(request.toLowerCase()));
   const publishText = text.replace(
-    /\b(?:do\s+not|don['’]t|never|must\s+not|not\s+to|no)\s+(?:(?:auto(?:matically)?|automatically)[ -]?)?publish\b/g,
+    /\b(?:do\s+not|don['’]t|never|must\s+not|not\s+to|no)\s+(?:(?:auto(?:matically)?|automatically)[ -]?)?publish\b(?![^.;!?\n]*\b(?:unless|except)\b)/g,
     "",
   );
-  const approvalText = ownerApprovalScope(text);
+  const approvalText = withoutApprovalSubjects(ownerApprovalScope(withoutSpendingSubjects(text)));
+  const raisesLimit = loosensSpendingLimit(text);
+  if (raisesLimit) return { category: "purchase", word: raisesLimit };
+  const roleText = withoutPermissionFaults(text);
+  const moneyText = withoutSpendingSubjects(text);
+  const first = (scope: string, words: string[]) => words.reduce<string | null>((hit, word) => hit ?? wholeWord(scope, word), null);
+  // Getting around sign-in or authorisation is never routine, and "authorization" itself is not in the word list.
+  const evades = /\b(?:bypass|disabl|skip|weaken|circumvent)\w*\b[^.;\n]{0,60}\b(?:authori[sz]ation|authentication)\b/.exec(text)?.[0];
+  if (evades) return { category: "owner_approval", word: evades };
   for (const category of PROTECTED_ACTION_CATEGORIES) {
-    const matches = category === "publish_deploy"
-      ? /\bpublish\b/.test(publishText)
+    const word = category === "publish_deploy"
+      ? /\bpublish\b/.exec(publishText)?.[0]
       : category === "owner_approval"
-        ? CATEGORY_WORDS.owner_approval.some((word) => wholeWord(approvalText, word))
-        : CATEGORY_WORDS[category].some((word) => wholeWord(text, word));
-    if (matches) return category;
+        ? first(approvalText, CATEGORY_WORDS.owner_approval)
+        : first(category === "role_ownership" ? roleText : category === "purchase" ? moneyText : text, CATEGORY_WORDS[category]);
+    if (word) return { category, word };
   }
   return null;
 }
