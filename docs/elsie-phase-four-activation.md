@@ -86,3 +86,21 @@ button for each enrollment. Fixture tests cover the visible review and Stop path
 acceptance is claimed. Supabase's current custom-role and JWT documentation was checked for the role
 switching design: https://supabase.com/docs/guides/storage/schema/custom-roles and
 https://supabase.com/docs/guides/auth/jwts. No signing key or worker credential was created or read.
+
+## January 1, 2027 — Step 2 continuity slice (issue #277, draft only)
+
+The original draft returned immediately when an unbounded Codex claim was leased, starving unrelated
+Claude work. The runtime now reports Codex's missing enforced ceiling without acquiring a Codex lease.
+Other already-authorized tasks get their own turn; a failed or uncertain receipt fences its own builder.
+An invalid shared receipt list or shared ledger failure still stops execution. No task is reassigned
+between providers and no uncertain submission is replayed. Builder-specific results identify the bottleneck.
+
+`elsie-resource-monitor.ts` introduces the portable, pure reporting policy: Lovable credits, Codex,
+Claude, GitHub and Supabase capacity rows distinguish verified, estimated and unavailable evidence;
+reserved capacity counts toward configurable alert thresholds (default 50/75/90/100). Units remain native,
+not assumed USD/CAD conversions. Missing, stale, conflicting or invalid inputs are unavailable.
+Worker heartbeat, progress age and queue-age summaries identify stalls. The recommendations do not
+reserve funds, change permissions, start work, switch builders or send notifications. Provider adapters,
+durable telemetry/alert delivery, actual 24-hour cost measurements and owner-facing integration remain
+to be implemented and validated. CAD $20/day is not a limit or authorization. This draft has not been
+reconciled with current main or deployed; prior activation gates still apply.
