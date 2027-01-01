@@ -218,7 +218,7 @@ export interface QueueAdvance { builder: OfficeBuilder; checked: boolean; finish
  * owner-queued task through the scoped claim. Does nothing (and makes no GitHub
  * call) when the builder has neither linked work nor queued tasks.
  */
-export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: string, builder: OfficeBuilder): Promise<QueueAdvance> {
+export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: string, builder: OfficeBuilder, automatic = false): Promise<QueueAdvance> {
   const none = (detail: string, checked = false): QueueAdvance => ({ builder, checked, finished: [], detail });
   const owner = await deps.workbench.verifyOwner(token);
   if (!owner.ok) return none(owner.message);
@@ -247,6 +247,14 @@ export async function advanceElsieQueueWith(deps: TaskExecutionDeps, token: stri
     return { builder, checked: true, finished, detail: `${BUILDER_LABEL[builder]} queue: ${waiting} waiting; not released (${why}).` };
   }
   const task = tasks.find(t => t.id === selection.task.id)!;
+  // Recheck immediately before an automatic claim, after potentially slow
+  // builder/status reads. A manual, explicitly requested release is separate.
+  if (automatic) {
+    const gate = await autopilotStepWith(deps.workbench, token, "");
+    if (!gate.confirmed || gate.mode !== "on") {
+      return { builder, checked: true, finished, detail: "Automatic release held: " + gate.detail };
+    }
+  }
   const outcome = await executeQueuedElsieTaskWith(deps, token, task.id, builder, true);
   const run = outcome.runs?.[0];
   return { builder, checked: true, finished,
@@ -309,31 +317,53 @@ export async function takeoverStatusWith(deps: TaskExecutionDeps, token: string,
   return { ok: !!note, detail: takeoverStatusText(note, change) };
 }
 
-export interface AutopilotStep { mode: AutopilotMode; changed: boolean; detail: string }
+export interface AutopilotStep { mode: AutopilotMode; changed: boolean; confirmed: boolean; detail: string }
 
-/** Reads the Office autopilot switch and flips it when John's own words say stop or resume.
- * Writes only the one Brain note; never starts, cancels or deletes any work. */
+/** Read or change the single owner-scoped switch. No build or provider call.
+ * Missing, invalid, stale/failed writes, or failed exact readback fail closed.
+ * Only an explicit owner command can create or change the note.
+ */
 export async function autopilotStepWith(workbench: TaskExecutionDeps['workbench'], token: string, request: string): Promise<AutopilotStep> {
-  const owner = await workbench.verifyOwner(token);
-  if (!owner.ok) return { mode: 'on', changed: false, detail: owner.message };
-  const path = `office_notes?id=eq.${encodeURIComponent(AUTOPILOT_NOTE_ID)}&owner_id=eq.${encodeURIComponent(owner.userId)}`;
-  const read = await workbench.rest<{ detail: string }[]>(token, 'GET', `${path}&select=detail&limit=1`);
-  if (!read.ok || !Array.isArray(read.data)) return { mode: 'on', changed: false, detail: 'The autopilot switch could not be read.' };
-  const current = parseAutopilot(firstRow<{ detail: string }>(read.data)?.detail);
   const wanted = autopilotCommand(request);
-  if (!wanted || wanted === current.mode) {
-    return { mode: current.mode, changed: false, detail: current.mode === 'stopped' ? 'Autopilot is stopped: queued work waits until John says resume.' : 'Autopilot is on.' };
+  const blocked = (reason: string): AutopilotStep => ({
+    mode: 'stopped', changed: false, confirmed: false,
+    detail: reason + ' Automatic release is blocked on this check; a durable stop or resume is not confirmed.',
+  });
+  type SwitchRow = { detail: string; updated_at: string };
+  try {
+    const owner = await workbench.verifyOwner(token);
+    if (!owner.ok) return blocked(owner.message);
+    const path = `office_notes?id=eq.${encodeURIComponent(AUTOPILOT_NOTE_ID)}&owner_id=eq.${encodeURIComponent(owner.userId)}`;
+    const readSwitch = () => workbench.rest<SwitchRow[]>(token, 'GET', `${path}&select=detail,updated_at&limit=2`);
+    const read = await readSwitch();
+    if (!read.ok || !Array.isArray(read.data) || read.data.length > 1) return blocked('The autopilot switch could not be read.');
+    const row = firstRow<SwitchRow>(read.data);
+    if ((read.data.length && !row) || (row && (typeof row.detail !== 'string' || typeof row.updated_at !== 'string' || !row.updated_at))) return blocked('The autopilot record version could not be verified.');
+    const current = parseAutopilot(row?.detail);
+    const currentDetail = current.mode === 'stopped'
+      ? 'Autopilot is stopped: queued work waits until John says resume.'
+      : 'Autopilot is on. Only previously authorized queued work is eligible.';
+    if (!wanted || (current.valid && wanted === current.mode)) {
+      if (!current.valid) return blocked('There is no valid saved autopilot state.');
+      return { mode: current.mode, changed: false, confirmed: true, detail: currentDetail };
+    }
+    const at = new Date().toISOString();
+    const body = { title: `Office autopilot: ${wanted}`, detail: autopilotDetail(wanted, at, 'Elsie for John', request), updated_at: at };
+    const saved = row
+      ? await workbench.rest(token, 'PATCH', `${path}&updated_at=eq.${encodeURIComponent(row.updated_at)}&detail=eq.${encodeURIComponent(row.detail)}`, body)
+      : await workbench.rest(token, 'POST', 'office_notes', { id: AUTOPILOT_NOTE_ID, owner_id: owner.userId, kind: 'decision', owner_name: '', provenance: 'john', source: 'John via Elsie', ...body });
+    if (!saved.ok) return blocked('The autopilot write could not be confirmed.');
+    const check = await readSwitch();
+    const confirmed = check.ok && Array.isArray(check.data) && check.data.length === 1 ? check.data[0] : null;
+    if (!confirmed || typeof confirmed.updated_at !== 'string' || !confirmed.updated_at || confirmed.detail !== body.detail || !parseAutopilot(confirmed.detail).valid || parseAutopilot(confirmed.detail).mode !== wanted)
+      return blocked('The autopilot write did not match exact readback. Check its saved state before retrying.');
+    return {
+      mode: wanted, changed: true, confirmed: true,
+      detail: wanted === 'stopped'
+        ? 'Autopilot stopped and saved. No new automatic queue release is authorized. Work already claimed or running may finish its current step.'
+        : 'Autopilot resumed and saved. Previously authorized queued jobs may advance on a later eligible turn; protected actions still wait for John. No job was started by this switch command.',
+    };
+  } catch {
+    return blocked('The autopilot switch could not be verified.');
   }
-  const at = new Date().toISOString();
-  const body = { title: `Office autopilot: ${wanted}`, detail: autopilotDetail(wanted, at, 'Elsie for John', request), updated_at: at };
-  const saved = read.data.length
-    ? await workbench.rest(token, 'PATCH', path, body)
-    : await workbench.rest(token, 'POST', 'office_notes', { id: AUTOPILOT_NOTE_ID, owner_id: owner.userId, kind: 'decision', owner_name: '', provenance: 'john', source: 'John via Elsie', ...body });
-  if (!saved.ok) return { mode: current.mode, changed: false, detail: 'The autopilot switch could not be saved; nothing changed.' };
-  return {
-    mode: wanted, changed: true,
-    detail: wanted === 'stopped'
-      ? 'Autopilot stopped. Nothing new starts on its own: Elsie\'s queue and the hourly Claude worker wait until you say resume. Work already running finishes its current step.'
-      : 'Autopilot back on. Queued jobs and Claude\'s handed-over jobs keep moving; money, security, sign-in, database and legal changes still wait for you.',
-  };
 }

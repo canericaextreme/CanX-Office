@@ -63,10 +63,14 @@ John: keep building "till I say stop, or there's money to be spent, or there's a
 He also chose (21 Oct, 14:35 UTC) that Claude presses Publish after each green merge.
 
 - **Switch:** Brain note `office-autopilot`, line 1 `AUTOPILOT: on|stopped | UPDATED | BY | NOTE`.
-  No note means on. Elsie flips it when John says "stop everything", "stop all work",
-  "pause the builds" or "resume work", "start building again" (`src/lib/autopilot.ts`).
-  While stopped, Elsie's queue releases nothing and the hourly Claude worker takes no
-  new job and publishes nothing. A new request John makes is still his OK for that job.
+  Missing, malformed or unreadable state holds automatic work. Explicit owner commands
+  "Stop everything", "Resume work" and "Check autopilot status" use the guarded switch
+  path before any reasoning-model call; switches require exact owner-scoped readback.
+  Resume does not launch a task in the same turn. Automatic builder queue release
+  requires a freshly confirmed on state and rechecks before claiming a job.
+  A separately authorized direct job retains its existing safeguards; already claimed
+  or running work may finish its current step. This does not enable an unattended worker;
+  any future worker must independently enforce the same switch and its own scoped grant.
 - **Legal:** contracts, lawsuits, licences, privacy policies, compliance and similar words
   stop a build or handover for John, like money (`touchesLegal`). Screen edits to the
   Office's own Legal room are not legal matters.

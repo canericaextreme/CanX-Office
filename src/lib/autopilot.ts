@@ -5,9 +5,9 @@
  *
  * One Brain note, office_notes `office-autopilot`, line 1:
  *   `AUTOPILOT: on|stopped | UPDATED: <iso> | BY: <who> | NOTE: <short text>`
- * Elsie flips it when John says "stop everything" / "resume work"; the hourly
- * Claude worker and Elsie's queue read it before starting anything on their own.
- * No note means on. A stop only halts work that would start by itself: a new
+ * Elsie flips it when John says "stop everything" / "resume work"; the
+ * automatic builder queue reads it. Any future unattended worker must too.
+ * Missing or unverified state means stopped. A stop only halts automatic work: a new
  * request John makes is still his OK for that one job.
  * Pure: no network, no storage.
  */
@@ -15,19 +15,20 @@
 export type AutopilotMode = "on" | "stopped";
 export const AUTOPILOT_NOTE_ID = "office-autopilot";
 
-export interface AutopilotState { mode: AutopilotMode; updated?: string; by?: string; note?: string }
+export interface AutopilotState { mode: AutopilotMode; valid: boolean; updated?: string; by?: string; note?: string }
 
 const field = (line: string, name: string) => new RegExp(`(?:^|\\|)\\s*${name}:\\s*([^|\\n]+)`, "i").exec(line)?.[1]?.trim();
 
-/** Reads line 1 of the switch note. A missing or unreadable note counts as on. */
+/** Only a recognised first-line switch state can permit automatic work. */
 export function parseAutopilot(detail: string | null | undefined): AutopilotState {
   const line = (detail ?? "").split("\n")[0] ?? "";
-  const raw = field(line, "AUTOPILOT")?.toLowerCase();
+  const raw = /^AUTOPILOT:\s*(on|stopped)\s*(?:\||$)/i.exec(line)?.[1]?.toLowerCase();
   const updated = field(line, "UPDATED");
   const by = field(line, "BY");
   const note = field(line, "NOTE");
   return {
-    mode: raw === "stopped" ? "stopped" : "on",
+    mode: raw === "on" ? "on" : "stopped",
+    valid: raw === "on" || raw === "stopped",
     ...(updated ? { updated: updated.slice(0, 40) } : {}),
     ...(by ? { by: by.slice(0, 40) } : {}),
     ...(note ? { note: note.slice(0, 200) } : {}),
@@ -38,25 +39,27 @@ export function autopilotDetail(mode: AutopilotMode, at: string, by: string, wor
   const said = words.replace(/[|\n\r]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
   return [
     `AUTOPILOT: ${mode} | UPDATED: ${at} | BY: ${by} | NOTE: John said "${said}"`,
-    "on = Elsie's queue and the hourly Claude worker keep building, merging and publishing routine Office changes.",
-    "stopped = nothing starts on its own until John says resume. Money, security, sign-in, database and legal changes always wait for John either way.",
+    "on = already authorized queued work is eligible for the existing guarded executor; unattended execution requires separate verified activation.",
+    "stopped = no new automatic queue release until John says resume. Money, security, sign-in, database and legal changes always wait for John either way.",
   ].join("\n");
 }
 
-const LEAD = String.raw`^(?:(?:ok(?:ay)?|yeah|yes|so|alright|all right|right|now|hey|elsie)[,.!]?\s+)*(?:please\s+)?`;
-const STOP = new RegExp(String.raw`${LEAD}(?:stop|pause|halt|freeze)\s+(?:all|every|everything|the autopilot|autopilot|building|the builds|all (?:the )?(?:work|builds|jobs))\b|\b(?:stop everything|stop all (?:the )?(?:work|builds|jobs)|turn (?:off|stop) (?:the )?autopilot|autopilot (?:off|stop))\b`, "i");
-const RESUME = new RegExp(String.raw`${LEAD}(?:resume|restart|unpause)\s+(?:all\s+)?(?:the\s+)?(?:work|builds|building|autopilot|everything|jobs)\b|\b(?:turn (?:the )?autopilot (?:back )?on|turn on (?:the )?autopilot|autopilot (?:on|resume)|start (?:building|work(?:ing)?) again|keep building again)\b`, "i");
+// A switch command must be John's actual imperative, not a quotation, example,
+// saved record, question, or a phrase buried in some other request.
+const LEAD = String.raw`^(?:(?:ok(?:ay)?|yeah|yes|so|alright|all right|right|now|hey|elsie)\b[,.!]?\s+)*(?:please\s+)?`;
+const END = String.raw`(?:\s+(?:now|please))*\s*[.!]?\s*$`;
+const STOP = new RegExp(LEAD + String.raw`(?:(?:stop|pause|halt|freeze)\s+(?:everything|all(?:\s+(?:the\s+)?(?:work|builds|jobs|tasks))?|every\s+(?:task|job|build)|(?:the\s+)?(?:autopilot|building|working|builds|work|jobs|tasks))|turn\s+(?:off|stop)\s+(?:the\s+)?autopilot|autopilot\s+(?:off|stop))` + END, "i");
+const RESUME = new RegExp(LEAD + String.raw`(?:(?:resume|restart|unpause)\s+(?:all\s+)?(?:the\s+)?(?:work|builds|building|autopilot|everything|jobs)|turn\s+(?:the\s+)?autopilot\s+(?:back\s+)?on|turn\s+on\s+(?:the\s+)?autopilot|autopilot\s+(?:on|resume)|start\s+(?:building|work(?:ing)?)\s+again|keep\s+building\s+again)` + END, "i");
+const STATUS = new RegExp(LEAD + String.raw`(?:check|show|read)\s+(?:the\s+)?(?:office\s+)?autopilot(?:\s+status)?` + END, "i");
 
-/** John's turn as a switch command, or null. Questions and "don't stop" never flip it. */
 export function autopilotCommand(request: string): AutopilotMode | null {
   const text = request.trim();
-  if (!text || /\?\s*$/.test(text)) return null;
-  if (/\b(?:don['’]?t|do not|never|no need to)\s+(?:stop|pause|halt)\b/i.test(text)) return null;
-  const stop = STOP.test(text);
-  const resume = RESUME.test(text);
-  if (stop === resume) return null;
-  return stop ? "stopped" : "on";
+  if (STOP.test(text)) return "stopped";
+  if (RESUME.test(text)) return "on";
+  return null;
 }
+
+export const isAutopilotStatusRequest = (request: string): boolean => STATUS.test(request.trim());
 
 /** Legal matters are John's call, like money: the builders and the Claude worker never take them on alone. */
 const LEGAL = /\b(?:legal(?:ly)?|lawyer|attorney|lawsuit|court|contracts?|licen[cs]e agreement|terms (?:of service|and conditions)|privacy policy|liabilit(?:y|ies)|regulator|regulatory|compliance|trademark|copyright|patent|indemnit(?:y|ies)|nda)\b/i;

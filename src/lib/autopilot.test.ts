@@ -1,20 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { autopilotCommand, autopilotDetail, parseAutopilot, touchesLegal } from "./autopilot";
+import { autopilotCommand, autopilotDetail, isAutopilotStatusRequest, parseAutopilot, touchesLegal } from "./autopilot";
 import { officeBuildProtectedCategory } from "./codex-task-handoff";
 import { autopilotStepWith } from "./task-execution.server";
 
 describe("Office autopilot switch", () => {
   it("hears John's stop and resume words", () => {
-    for (const t of ["Stop everything.", "Okay, stop all work", "Elsie, pause the builds", "Stop building", "Turn off the autopilot"]) expect(autopilotCommand(t)).toBe("stopped");
+    for (const t of ["Stop everything.", "Okay, stop all work", "Elsie, pause the builds", "Stop building", "Turn off the autopilot", "Elsie, please stop everything now.", "Stop all tasks"]) expect(autopilotCommand(t)).toBe("stopped");
     for (const t of ["Resume work", "Okay, resume the builds", "Start building again", "Turn the autopilot back on"]) expect(autopilotCommand(t)).toBe("on");
   });
 
   it("never flips on questions, negations or ordinary requests", () => {
-    for (const t of ["Should I stop everything?", "Don't stop the builds", "Stop the music in the Reception room", "Fix the Finance heading", ""]) expect(autopilotCommand(t)).toBeNull();
+    for (const t of ["Should I stop everything?", "Don't stop the builds", "Stop the music in the Reception room", "Fix the Finance heading", "Explain how to resume work", "Example: stop everything", "Do not resume work", "Tell Claude to resume work", "Autopilot on is an example", "Stop the work on one task", ""]) expect(autopilotCommand(t)).toBeNull();
   });
 
-  it("reads line 1 of the note and treats a missing note as on", () => {
-    expect(parseAutopilot(undefined).mode).toBe("on");
+  it("reads only a recognised first-line state and fails closed on missing or invalid notes", () => {
+    for (const invalid of [undefined, "", "AUTOPILOT: maybe", "example | AUTOPILOT: on", "note\nAUTOPILOT: on"]) expect(parseAutopilot(invalid)).toMatchObject({ mode: "stopped", valid: false });
+    expect(parseAutopilot("AUTOPILOT: on")).toMatchObject({ mode: "on", valid: true });
+    expect(isAutopilotStatusRequest("Elsie, check autopilot status.")).toBe(true);
+    expect(isAutopilotStatusRequest("Explain how to check autopilot status")).toBe(false);
     const detail = autopilotDetail("stopped", "2026-10-21T15:00:00Z", "Elsie for John", "Stop | everything\nnow");
     expect(detail.split("\n")[0]).toBe('AUTOPILOT: stopped | UPDATED: 2026-10-21T15:00:00Z | BY: Elsie for John | NOTE: John said "Stop everything now"');
     expect(parseAutopilot(detail)).toMatchObject({ mode: "stopped", updated: "2026-10-21T15:00:00Z", by: "Elsie for John" });
@@ -33,36 +36,67 @@ describe("legal gate", () => {
 
 describe("autopilotStepWith", () => {
   const owner = { ok: true as const, userId: "owner-1" };
-  const workbench = (existing: { detail: string }[], calls: { method: string; path: string; body?: Record<string, unknown> }[]) => ({
-    verifyOwner: async () => owner,
-    reserve: async () => ({ ok: false }) as never,
-    settle: async () => undefined,
-    ensureBudget: async () => ({ ok: true }),
-    rest: async <T,>(_t: string, method: string, path: string, body?: Record<string, unknown>) => {
-      calls.push({ method, path, ...(body ? { body } : {}) });
-      return { ok: true, data: (method === "GET" ? existing : [{}]) as T };
-    },
-  });
+  type Row = { detail: string; updated_at: string };
+  type Call = { method: string; path: string; body?: Record<string, unknown> };
+  function fixture(existing: Row[] = [], flags: { readFails?: boolean; writeFails?: boolean; mismatch?: boolean; throwRead?: boolean; ownerDenied?: boolean } = {}) {
+    let records = [...existing];
+    const calls: Call[] = [];
+    const workbench = {
+      verifyOwner: async () => flags.ownerDenied ? { ok: false, message: "MFA required" } : owner,
+      rest: async (_t: string, method: string, path: string, body?: Record<string, unknown>) => {
+        calls.push({ method, path, ...(body ? { body } : {}) });
+        if (method === "GET") {
+          if (flags.throwRead) throw Error("offline");
+          return flags.readFails ? { ok: false } : { ok: true, data: records };
+        }
+        if (flags.writeFails) return { ok: false };
+        if (!flags.mismatch) records = [{ detail: String(body?.["detail"]), updated_at: String(body?.["updated_at"]) }];
+        return { ok: true, data: records };
+      },
+    };
+    return { workbench: workbench as never, calls };
+  }
+  const row = (detail: string): Row => ({ detail, updated_at: "2026-10-21T15:00:00Z" });
 
-  it("creates the stopped note when John says stop", async () => {
-    const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
-    const step = await autopilotStepWith(workbench([], calls) as never, "t", "Stop everything");
-    expect(step).toMatchObject({ mode: "stopped", changed: true });
-    expect(calls[1]).toMatchObject({ method: "POST", path: "office_notes" });
-    expect(String(calls[1]?.body?.["detail"])).toMatch(/^AUTOPILOT: stopped \|/);
+  it("creates and independently reads back a stopped note when John says stop", async () => {
+    const f = fixture();
+    expect(await autopilotStepWith(f.workbench, "t", "Stop everything")).toMatchObject({ mode: "stopped", changed: true, confirmed: true });
+    expect(f.calls.map(c => c.method)).toEqual(["GET", "POST", "GET"]);
+    expect(f.calls[1]).toMatchObject({ path: "office_notes", body: expect.objectContaining({ owner_id: "owner-1", detail: expect.stringMatching(/^AUTOPILOT: stopped \|/) }) });
   });
 
   it("only reads when nothing is said about the switch", async () => {
-    const calls: { method: string; path: string }[] = [];
-    const step = await autopilotStepWith(workbench([{ detail: "AUTOPILOT: stopped | UPDATED: x" }], calls) as never, "t", "Check Claude builds");
-    expect(step).toMatchObject({ mode: "stopped", changed: false });
-    expect(calls.map(c => c.method)).toEqual(["GET"]);
+    const f = fixture([row("AUTOPILOT: stopped")]);
+    expect(await autopilotStepWith(f.workbench, "t", "Check Claude builds")).toMatchObject({ mode: "stopped", changed: false, confirmed: true });
+    expect(f.calls.map(c => c.method)).toEqual(["GET"]);
   });
 
-  it("resumes an existing stopped note in place", async () => {
-    const calls: { method: string; path: string }[] = [];
-    const step = await autopilotStepWith(workbench([{ detail: "AUTOPILOT: stopped" }], calls) as never, "t", "Resume work");
-    expect(step).toMatchObject({ mode: "on", changed: true });
-    expect(calls[1]?.method).toBe("PATCH");
+  it("resumes an existing stopped note with a version-checked write and readback", async () => {
+    const f = fixture([row("AUTOPILOT: stopped")]);
+    expect(await autopilotStepWith(f.workbench, "t", "Resume work")).toMatchObject({ mode: "on", changed: true, confirmed: true });
+    expect(f.calls.map(c => c.method)).toEqual(["GET", "PATCH", "GET"]);
+    expect(f.calls[1]?.path).toContain("updated_at=eq.");
+    expect(f.calls[1]?.path).toContain("owner_id=eq.owner-1");
+  });
+
+  it("does not write when the valid switch is already in the requested state", async () => {
+    const f = fixture([row("AUTOPILOT: stopped")]);
+    expect(await autopilotStepWith(f.workbench, "t", "Stop everything")).toMatchObject({ mode: "stopped", changed: false, confirmed: true });
+    expect(f.calls.map(c => c.method)).toEqual(["GET"]);
+  });
+
+  it.each([{ existing: [] }, { existing: [row("AUTOPILOT: unknown")] }])("never permits automatic work with an absent or invalid switch: %j", async ({ existing }) => {
+    const f = fixture(existing);
+    expect(await autopilotStepWith(f.workbench, "t", "")).toMatchObject({ mode: "stopped", changed: false, confirmed: false });
+    expect(f.calls.map(c => c.method)).toEqual(["GET"]);
+  });
+
+  it.each([{ readFails: true }, { throwRead: true }, { ownerDenied: true }, { writeFails: true }, { mismatch: true }])("fails closed when the switch cannot be verified: %j", async (flags) => {
+    const f = fixture([row("AUTOPILOT: on")], flags);
+    expect(await autopilotStepWith(f.workbench, "t", "Stop everything")).toMatchObject({ mode: "stopped", changed: false, confirmed: false });
+  });
+  it("never reports a failed resume as on", async () => {
+    const f = fixture([row("AUTOPILOT: stopped")], { mismatch: true });
+    expect(await autopilotStepWith(f.workbench, "t", "Resume work")).toMatchObject({ mode: "stopped", confirmed: false });
   });
 });

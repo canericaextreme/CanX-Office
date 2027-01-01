@@ -59,7 +59,10 @@ describe("the owner's records are read together, not one after another", () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const started: string[] = [];
+    // Queue advancement is allowed only when the owner-scoped switch is confirmed on.
+    const workbenchRest = (async () => ({ ok: true, data: [{ detail: "AUTOPILOT: on", updated_at: "2026-10-21T15:00:00Z" }] })) as unknown as NonNullable<ManagerDeps["workbenchRest"]>;
     const { d, bodies } = deps({
+      workbenchRest,
       advanceBuilderQueue: async builder => {
         started.push(`queue:${builder}`);
         await gate;

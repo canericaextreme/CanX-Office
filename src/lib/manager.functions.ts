@@ -79,6 +79,7 @@ import { roomGuideForModel, sanitizeScreen, type ScreenSnapshot } from "./room-g
 import { routeSkillsForRoom } from "./office-skills";
 import { handoffTextWith } from "./text-colleague-handoff";
 import { brainNoteSaveIntent, saveManagerBrainWith } from "./manager-brain-save";
+import { autopilotCommand, isAutopilotStatusRequest } from "./autopilot";
 import { managerConnectionFailure } from "./manager-connection-errors";
 import { archiveManagerTaskWith, findSavedItemsWith, moveSavedItemWith, restoreManagerTaskWith, sweepStaleTasksWith, adviceOnlyWarning, MOVABLE_ROOMS } from "./work-sorting";
 import { STALLED_AFTER_MS } from "./pretrip";
@@ -1425,7 +1426,7 @@ async function advanceBuilderQueues(deps: ManagerDeps, token: string): Promise<Q
       build: (x: string, r?: string, p?: number, id?: number) => runBuild("codex", x, r, p, id),
       buildClaude: (x: string, r?: string, p?: number, id?: number) => runBuild("claude", x, r, p, id),
       readChange: deps.readClaudeChange ?? defaultReadClaudeChange,
-    }, t, builder);
+    }, t, builder, true);
   });
   const settled = await Promise.allSettled((["claude", "codex"] as const).map(builder => step(builder, token)));
   return settled.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
@@ -1470,7 +1471,7 @@ async function executeToolCalls(
     }
     // An action suggested by the provider cannot override John's read-only or
     // hypothetical request, including task writes and status-evidence updates.
-    if (!brainSaveOnly && requestIsDiscussionOnly(currentRequest) && ["start_codex_build", "start_claude_build", "execute_task", "create_task", "assign_task", "verify_task", "update_task", "archive_task", "restore_task", "sweep_stale_tasks", "move_saved_item", "file_on_brain_shelf", "request_approval", "log_change", "preview_appearance", "hand_to_claude_worker", "create_drive_file", "update_drive_file", "save_brain_note"].includes(call.name)) {
+    if (!brainSaveOnly && requestIsDiscussionOnly(currentRequest) && ["start_codex_build", "start_claude_build", "release_next_elsie_task", "execute_task", "create_task", "assign_task", "verify_task", "update_task", "archive_task", "restore_task", "sweep_stale_tasks", "move_saved_item", "file_on_brain_shelf", "request_approval", "log_change", "preview_appearance", "hand_to_claude_worker", "create_drive_file", "update_drive_file", "save_brain_note"].includes(call.name)) {
       actionResults.push({ name: call.name, risk: "green", status: "stopped", detail: "This was discussion or a read-only request. No Office action was carried out." });
       continue;
     }
@@ -2022,6 +2023,14 @@ export async function runManagerChatWith(
   }
 
   const statusRequest = data.messages.at(-1);
+  // Owner stop/resume/status is deterministic, before provider/builder calls,
+  // and before the generic discussion filter can suppress the switch write.
+  if (statusRequest?.role === "user" && (autopilotCommand(statusRequest.content) || isAutopilotStatusRequest(statusRequest.content))) {
+    const step = await autopilotStepWith(buildWorkbenchDeps(deps), data.accessToken, statusRequest.content);
+    return { ok: step.confirmed, code: step.confirmed ? "ok" : "context_unavailable", provider: "none", state: step.confirmed ? "verified" : "configured_unverified", model: null,
+      text: step.detail, ...(step.confirmed ? {} : { detail: step.detail }), toolCalls: [],
+      actionResults: [{ name: "office_autopilot", risk: "green", status: step.confirmed ? "done" : "stopped", detail: step.detail }] };
+  }
   // Greetings and app-directory facts need no queue polling, private reads or
   // provider round trip. Authentication still precedes every server reply.
   const quickReply = statusRequest?.role === "user"
@@ -2114,11 +2123,12 @@ export async function runManagerChatWith(
   // An explicit "don't send / read-only / just asking" turn never releases work.
   // 21 Oct: John's "stop everything" / "resume work" flips the Office autopilot switch
   // (Brain note office-autopilot); while stopped, queued work is not released.
-  const holdQueue = requestIsDiscussionOnly(turnRequest) || brainNoteSaveIntent(turnRequest) === "save-only";
-  const autopilot = !holdQueue && deps.queueAutoAdvance
-    ? await autopilotStepWith(buildWorkbenchDeps(deps), data.accessToken, turnRequest).catch(() => null)
+  const holdQueue = statusRequest?.role !== "user" || requestIsDiscussionOnly(turnRequest) || brainNoteSaveIntent(turnRequest) === "save-only";
+  const autopilot = !holdQueue && (deps.queueAutoAdvance || deps.advanceBuilderQueue)
+    ? await autopilotStepWith(buildWorkbenchDeps(deps), data.accessToken, "").catch(() => null)
     : null;
-  const queueSteps = holdQueue || autopilot?.mode === "stopped" ? [] : await advanceBuilderQueues(deps, data.accessToken);
+  const queueSteps = !holdQueue && autopilot?.confirmed && autopilot.mode === "on"
+    ? await advanceBuilderQueues(deps, data.accessToken) : [];
   diag("queue_checked");
   // Only real changes are announced; a refused release stays in the action log.
   const queueNews = (autopilot?.changed ? [autopilot.detail] : []).concat(queueSteps.flatMap(step => [...step.finished, ...(step.started?.ok ? [`Started the next queued ${BUILDER_LABEL[step.builder]} task "${step.started.title}". ${step.started.detail}`] : [])]));
@@ -2127,7 +2137,7 @@ export async function runManagerChatWith(
     detail: [...step.finished, step.started ? step.started.detail : step.detail].join(" "),
   }));
   const queueContext = [
-    autopilot ? `Office autopilot switch [server read, verified owner]: ${autopilot.detail}` : "",
+    autopilot ? `Office autopilot switch [${autopilot.confirmed ? "verified read" : "unverified; automatic work held"}]: ${autopilot.detail}` : "",
     queueSteps.some(step => step.checked)
       ? "Builder queue step just now [server action, verified owner]: " + queueSteps.filter(step => step.checked).map(step => [...step.finished, step.started ? step.detail + " " + step.started.detail : step.detail].join(" ")).join(" ")
       : "",
